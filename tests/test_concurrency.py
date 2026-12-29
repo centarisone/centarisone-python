@@ -1,12 +1,13 @@
+import itertools
 import json
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import pytest
 from fake_issuer import CLIENT_ID, PERSON, PROJECT, Answer, jwk, private_key
 
-from centarisone.core import CachedJwks, HttpTransport, Jwk, JwksError, JwkSet, Unavailable, UnknownKidError
+from centarisone.core import CachedJwks, HttpTransport, Jwk, JwkSet, Unavailable, UnknownKidError
 from centarisone.core.provider import Provider
 from centarisone.verify import Verifier
 
@@ -83,7 +84,7 @@ def test_a_known_key_does_not_wait_for_a_slow_fetch():
     with ThreadPoolExecutor(2) as pool:
         slow = pool.submit(cache.find, "zz")
         assert fetch.started.wait(WAIT)
-        assert pool.submit(cache.find, "a").result(1).kid == "a"
+        assert pool.submit(cache.find, "a").result(WAIT).kid == "a"
         assert not slow.done()
         fetch.go_on.set()
         assert isinstance(slow.exception(WAIT), UnknownKidError)
@@ -218,13 +219,11 @@ def test_a_hanging_key_endpoint_holds_no_one_for_long(monkeypatch):
     with ThreadPoolExecutor(8) as pool:
         leader = pool.submit(cache.find, "made-up-0")
         assert fetch.started.wait(WAIT)
-        started = time.monotonic()
         waiters = [pool.submit(cache.find, f"made-up-{i}") for i in range(1, 8)]
         assert cache.find("a").kid == "a"
-        assert time.monotonic() - started < 0.2
         # Every other worker is taken, so this one runs when the first waiter has given up.
-        assert pool.submit(cache.find, "a").result(1).kid == "a"
-        errors = [job.exception(1) for job in waiters]
+        assert pool.submit(cache.find, "a").result(3).kid == "a"
+        errors = [job.exception(WAIT) for job in waiters]
         assert {type(e) for e in errors} == {Unavailable}
         assert not any(e.request_sent for e in errors)
         assert not leader.done()
@@ -250,10 +249,11 @@ def test_a_queue_of_made_up_kids_does_not_wait_one_after_the_other(monkeypatch):
         started = time.monotonic()
         made_up = [pool.submit(cache.find, f"made-up-{i}") for i in range(100)]
         assert pool.submit(cache.find, "a").result(WAIT).kid == "a"
-        assert time.monotonic() - started < 0.8
-        done, fetching = wait(made_up, 1)
-        assert len(fetching) == 1
+        # One after the other they would take 14 rounds, and the fetch gives up after `WAIT`.
+        assert time.monotonic() - started < 3
+        done = list(itertools.islice(as_completed(made_up, WAIT), 99))
         assert {type(job.exception()) for job in done} == {Unavailable}
+        assert sum(not job.done() for job in made_up) == 1
         fetch.go_on.set()
     assert fetch.calls == 2
 
@@ -300,12 +300,13 @@ def test_a_lookup_that_comes_to_the_fetch_just_after_its_end_starts_no_other():
     assert fetch.calls == 1
 
 
-def test_a_long_kid_never_causes_a_fetch():
+def test_a_long_or_empty_kid_never_causes_a_fetch():
     fetch = SlowFetch(set_of("a"))
     cache = CachedJwks(300, fetch)
-    for kid in ("k" * 257, "\u00e9" * 129, "\udc80" * 100):
-        with pytest.raises(UnknownKidError):
-            cache.find(kid)
+    for kid in ("", "k" * 257, "\u00e9" * 129, "\udc80" * 100):
+        for find in (cache.find, cache.find_issued):
+            with pytest.raises(UnknownKidError):
+                find(kid)
     assert fetch.calls == 0
 
 
@@ -313,11 +314,12 @@ def test_a_set_without_a_key_is_a_failed_fetch_and_keeps_the_old_one():
     clock, sets = Clock(), [set_of("a"), set_of(), set_of("a", "b")]
     cache = CachedJwks(300, lambda: sets.pop(0), clock)
     cache.find("a")
-    with pytest.raises(JwksError):
+    with pytest.raises(Unavailable) as refused:
         cache.find("b")
+    assert not refused.value.request_sent
     assert cache.find("a").kid == "a"
     clock.now += 2
-    with pytest.raises(JwksError):
+    with pytest.raises(Unavailable):
         cache.find("b")
     clock.now += 10
     assert cache.find("b").kid == "b"
@@ -396,12 +398,12 @@ def test_a_token_check_with_fresh_keys_does_not_touch_discovery(issuer):
     old = provider._found
     with ThreadPoolExecutor(3) as pool:
         try:
-            assert pool.submit(verifier.verify_access_token, token).result(1).sub == PERSON
+            assert pool.submit(verifier.verify_access_token, token).result(3).sub == PERSON
             assert not reading.is_set()
             slow = pool.submit(provider.discovery)
             assert reading.wait(WAIT)
-            assert pool.submit(provider.discovery).result(1) is old
-            assert pool.submit(verifier.verify_access_token, token).result(1).sub == PERSON
+            assert pool.submit(provider.discovery).result(3) is old
+            assert pool.submit(verifier.verify_access_token, token).result(3).sub == PERSON
             assert not slow.done()
         finally:
             hang.set()

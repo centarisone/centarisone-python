@@ -13,12 +13,13 @@ from typing import Any
 
 from cryptography.hazmat.primitives.asymmetric import rsa
 
-from .errors import JwksError, UnknownKidError, fresh_copy
+from .errors import JwksError, Unavailable, UnknownKidError, fresh_copy
 from .single_flight import SingleFlight
 
 # Anyone can send a token with a made-up kid, so what one can cause or fill has a limit.
 _MAX_CONFIRMED_MISSING = 1000
 _MAX_KID_BYTES = 256
+_MIN_KEY_BITS = 2048
 _UNKNOWN_KID_PAUSE_SECS = 10
 _FAILURE_SHARED_SECS = 1
 # Only for those who wait: the caller that fetches has the time limit of its transport, since a
@@ -53,7 +54,7 @@ class JwkSet:
 
     @classmethod
     def from_dict(cls, document: dict[str, Any]) -> JwkSet:
-        """Only the usable keys: RSA, for RS256 signatures, with a `kid`."""
+        """Only the usable keys: RSA of 2048 bits or more, for RS256 signatures, with a `kid`."""
         raw_keys = document.get("keys") if isinstance(document, dict) else None
         if not isinstance(raw_keys, list):
             raise JwksError("failed to parse JWKS: no list of keys")
@@ -72,10 +73,13 @@ def _usable_key(raw: object) -> Jwk | None:
         return None
     key = Jwk(kid=raw["kid"], kty=raw["kty"], n=raw["n"], e=raw["e"], alg=raw.get("alg"))
     try:
-        key.public_key()
+        return key if key.public_key().key_size >= _MIN_KEY_BITS else None
     except ValueError:
         return None
-    return key
+
+
+def _is_possible(kid: str) -> bool:
+    return 0 < len(kid.encode("utf-8", "surrogatepass")) <= _MAX_KID_BYTES
 
 
 class CachedJwks:
@@ -110,7 +114,7 @@ class CachedJwks:
         cached set and no fetch for an unknown `kid` ended in the last 10 seconds. While a fetch
         runs, waits for its answer instead, but with a fresh set not for one that has run for 2
         seconds. Raises `UnknownKidError`, or what `fetch` raised."""
-        if len(kid.encode("utf-8", "surrogatepass")) > _MAX_KID_BYTES:
+        if not _is_possible(kid):
             raise UnknownKidError(None)
         while True:
             with self._lock:
@@ -129,7 +133,7 @@ class CachedJwks:
         """For a token that just came from the token endpoint. Its code or refresh token is used up
         and nobody else can put a made-up `kid` there, so this waits for as long as a fetch takes,
         and asks again without a pause. Never for a token that somebody sends to an API."""
-        if len(kid.encode("utf-8", "surrogatepass")) > _MAX_KID_BYTES:
+        if not _is_possible(kid):
             raise UnknownKidError(None)
         # The first fetch can be one that began before the token was signed; the second cannot.
         for _ in range(2):
@@ -210,7 +214,7 @@ class CachedJwks:
         try:
             new_set = self._fetch()
             if not new_set.keys:
-                raise JwksError("the JWKS has no usable key")
+                raise Unavailable("the key set has no usable key", request_sent=False)
         except BaseException as e:
             with self._lock:
                 self._ended(for_unknown_kid)

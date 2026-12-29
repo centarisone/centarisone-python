@@ -6,7 +6,7 @@ import json
 import jwt as pyjwt
 import pytest
 from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import padding
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from fake_issuer import CLIENT_ID, PERSON, PROJECT, Answer, b64url, jwk, private_key
 
 from centarisone.core import (
@@ -102,6 +102,7 @@ def test_only_usable_keys_are_kept():
         good | {"n": "AQAB"},
         good | {"n": "\u00e9"},
         good | {"kid": ""},
+        jwk(rsa.generate_private_key(public_exponent=65537, key_size=1024), "short"),
         good | {"alg": "RS512"},
         good | {"use": "enc"},
     ]

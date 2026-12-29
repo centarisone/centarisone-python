@@ -73,7 +73,8 @@ class AnswerTooLarge(CoreError):
 
 
 class Unavailable(CoreError):
-    """Centarisone cannot be reached, or answered with 429 or 5xx. `status` is `None` when there
+    """Centarisone cannot be reached, or answered with 429 or 5xx, and
+    for discovery and the keys with anything but 2xx. `status` is `None` when there
     was no answer. `request_sent` says whether the request with the code or refresh token went out:
     when it did not, the call can be made again; when it did, the person signs in again."""
 
@@ -84,7 +85,7 @@ class Unavailable(CoreError):
 
 
 class FetchUnavailable(Unavailable, HttpStatusError):
-    """`Unavailable` for discovery or the key set. Also an `HttpStatusError`."""
+    """Discovery or the key set answered with anything but 2xx. Also an `HttpStatusError`."""
 
     status: int
 

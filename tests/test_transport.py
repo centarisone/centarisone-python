@@ -134,12 +134,12 @@ def test_one_time_limit_for_all_addresses(monkeypatch):
         raise TimeoutError
 
     address = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 9))
-    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: [address] * 3)
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: [address] * 5)
     monkeypatch.setattr(socket.socket, "connect", never_answers)
     started = time.monotonic()
     with pytest.raises(Unavailable) as refused:
         HttpTransport(timeout_secs=0.6).post_form("http://127.0.0.1:9/a", {"code": "x"})
-    assert 0.5 < time.monotonic() - started < 1
+    assert 0.5 < time.monotonic() - started < 2  # 3 seconds when each has the whole limit
     assert not refused.value.request_sent
 
 

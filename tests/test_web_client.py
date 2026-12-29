@@ -8,7 +8,7 @@ from urllib.parse import parse_qsl, urlsplit
 import pytest
 from fake_issuer import CLIENT_ID, CLIENT_SECRET, PERSON, PROJECT, Answer, jwk, private_key
 
-from centarisone.core import DiscoveryError, HttpStatusError, IssuerMismatchError
+from centarisone.core import DiscoveryError, IssuerMismatchError
 from centarisone.core.errors import FetchUnavailable
 from centarisone.web import (
     AttemptMismatch,
@@ -435,11 +435,13 @@ ELSEWHERE = Answer(302, "", {"Location": "/elsewhere"})
     ("path", "answer", "expected"),
     [
         (DISCOVERY, Answer(503), FetchUnavailable),
-        (DISCOVERY, ELSEWHERE, HttpStatusError),
+        (DISCOVERY, ELSEWHERE, FetchUnavailable),
+        (DISCOVERY, Answer(404), FetchUnavailable),
         (DISCOVERY, Answer(200, "{}"), DiscoveryError),
         (DISCOVERY, Answer(how="drop"), Unavailable),
         (KEYS, Answer(503), FetchUnavailable),
-        (KEYS, ELSEWHERE, Unavailable),
+        (KEYS, ELSEWHERE, FetchUnavailable),
+        (KEYS, Answer(404), FetchUnavailable),
         (KEYS, Answer(200, "{}"), Unavailable),
         (KEYS, Answer(how="drop"), Unavailable),
     ],

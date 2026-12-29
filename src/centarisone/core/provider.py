@@ -13,7 +13,6 @@ from .errors import (
     CentarisoneError,
     CoreError,
     FetchUnavailable,
-    HttpStatusError,
     InvalidArgument,
     IssuerMismatchError,
     Unavailable,
@@ -67,7 +66,7 @@ class Provider:
     def discovery(self) -> Discovery:
         with self._lock:
             found = self._found
-            due = found is None or self._clock() >= self._read_again_at
+            due = found is not None and self._clock() >= self._read_again_at
             if due:
                 # The others go on with the old document while this caller reads it again.
                 self._read_again_at = self._clock() + DISCOVERY_RETRY_SECS
@@ -116,15 +115,11 @@ class Provider:
     def _fetch_keys(self) -> JwkSet:
         jwks_uri = self.discovery().jwks_uri
         try:
-            keys = JwkSet.from_dict(self._get_json(jwks_uri))
+            return JwkSet.from_dict(self._get_json(jwks_uri))
         except Unavailable:
             raise
         except CoreError as e:
             failure = str(e)
-        else:
-            if keys.keys:
-                return keys
-            failure = "the key set has no usable key"
         raise Unavailable(failure, request_sent=False)
 
     def _get_json(self, url: str) -> Any:
@@ -134,10 +129,8 @@ class Provider:
             # What went out was this GET, not a request with a code or refresh token.
             e.request_sent = False
             raise
-        if status == 429 or status >= 500:
-            raise FetchUnavailable(url, status)
         if not (200 <= status < 300):
-            raise HttpStatusError(url, status)
+            raise FetchUnavailable(url, status)
         if len(body) > MAX_ANSWER_BYTES:
             raise AnswerTooLarge
         return parse_json(body)

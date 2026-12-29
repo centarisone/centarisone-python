@@ -42,15 +42,18 @@ response.set_cookie("sign_in", attempt_id, max_age=600, httponly=True, secure=Tr
 redirect(attempt.authorize_url)
 
 # Callback, with or without `error`
-attempt_id = request.cookies["sign_in"]
-attempt = LoginAttempt.from_dict(attempts.get(attempt_id))
+attempt_id = request.cookies.get("sign_in")
+stored = attempts.get(attempt_id) if attempt_id else None
+if stored is None:
+    abort(400)  # a link from somebody else, or an attempt that is over
+attempt = LoginAttempt.from_dict(stored)
 client.check_callback(attempt, query.get("state"), query.get("iss"))
 # One step that reads and deletes, and fails when it is gone: a callback can arrive twice.
 attempt = LoginAttempt.from_dict(attempts.take(attempt_id))
 if "error" in query:
     show("The sign-in did not work")
 else:
-    tokens = client.exchange_code(attempt, query["code"], query["state"], query["iss"])
+    tokens = client.exchange_code(attempt, query.get("code", ""), query["state"], query["iss"])
     session.new_id()
     session["sub"] = tokens.id_claims.sub
 
@@ -63,7 +66,7 @@ redirect(client.sign_out_url(id_token=tokens.id_token, return_to="https://app.ex
 client.client_credentials().access_token
 ```
 
-`attempts`, `session`, `query`, `request`, `response`, `redirect` and `show` stand for what your application and its framework have.
+`attempts`, `session`, `query`, `request`, `response`, `redirect`, `abort` and `show` stand for what your application and its framework have.
 
 What your application must do:
 
@@ -94,8 +97,16 @@ Your program listens on `127.0.0.1` or `::1` itself, and keeps the tokens in the
 ## API
 
 ```python
-from centarisone.core import CoreError, HttpTransport
-from centarisone.verify import Resource, Verifier, VerifyError, check_permission
+from centarisone.core import CoreError, HttpTransport, Unavailable
+from centarisone.verify import (
+    Forbidden,
+    Resource,
+    Unauthorized,
+    Unexpected,
+    Verifier,
+    VerifyError,
+    check_permission,
+)
 
 verifier = Verifier("https://auth.example.com", "1234567890123456")
 
@@ -106,18 +117,25 @@ except VerifyError:
 except CoreError:
     answer(503)  # the keys cannot be had, which says nothing about the token
 
-decision = check_permission(
-    HttpTransport().post_json_bearer,
-    "https://auth.example.com",
-    token,
-    "stock.read",
-    Resource("stock", "42", {"outlet": "north"}),  # may be left out
-)
+try:
+    decision = check_permission(
+        HttpTransport().post_json_bearer,
+        "https://auth.example.com",
+        token,
+        "stock.read",
+        Resource("stock", "42", {"outlet": "north"}),  # may be left out
+    )
+except Unauthorized:
+    answer(401)
+except Forbidden:
+    answer(403)  # no organization selected, or access to it has ended
+except (Unavailable, Unexpected):
+    answer(503)
 if not decision.allowed:
     answer(403)
 ```
 
-`if decision:` raises a `TypeError`, so that a denial cannot pass for a yes. When `check_permission` raises, there is no decision: do not go on. `Unauthorized` is a 401 and `Unavailable` a 503.
+`if decision:` raises a `TypeError`, so that a denial cannot pass for a yes. When `check_permission` raises, there is no decision, so `answer` must end the request. `Unavailable` means that there was no answer. `Unexpected` is any other answer, also 429 and 5xx; its `status` says which.
 
 `claims.roles` and `claims.permissions` hold the grants without a condition, for the organization in `claims.org_id`, as they were when the token was issued. They never show a deny policy or a grant with a condition: a permission that a policy takes away is still in the list. A project that uses either asks `check_permission`.
 
@@ -131,10 +149,11 @@ Every one is a `CentarisoneError`, so a callback handler can catch that one clas
 | `IdTokenInvalid`, `VerifyError` | The ID token or the access token was refused. `reason` says why |
 | `InvalidGrant` | The person signs in again |
 | `InvalidClient` | The `client_id` or the secret is wrong |
-| `Unavailable` | No connection, 429, 5xx, or no usable keys. `request_sent` says whether the code or refresh token went out |
+| `Unauthorized`, `Forbidden`, `Unexpected` | Only from `check_permission`: it answered 401, 403, or anything else that is not a decision |
+| `Unavailable` | No connection, 429, 5xx, or no usable keys. For discovery and the keys, any answer but 2xx. Not for an answer of `check_permission`. `request_sent` says whether the code or refresh token went out |
 | `UnexpectedAnswer` | Any other answer |
 | `InvalidArgument` | A setting or an argument is wrong. No request was made. Also a `ValueError` |
-| Another `CoreError` | Discovery is not usable |
+| Another `CoreError` | The discovery document is not usable |
 
 ## HTTP
 
