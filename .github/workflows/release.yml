@@ -1,0 +1,80 @@
+name: release
+
+# Uses the App token, not GITHUB_TOKEN, so the push actually triggers further CI. It opens the
+# Release PR and tags; it publishes to no registry.
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Two pushes close together must not race on the same Release PR.
+    concurrency:
+      group: release-please-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - name: Get a write token from the GitHub App
+        id: token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.VOC_RELEASE_CLIENT_ID }}
+          private-key: ${{ secrets.VOC_RELEASE_APP_KEY }}
+
+      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        with:
+          token: ${{ steps.token.outputs.token }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+          target-branch: main
+
+  # release-please never regenerates uv.lock; relocks and pushes via the App token.
+  sync-lockfile:
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Get a write token from the GitHub App
+        id: token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.VOC_RELEASE_CLIENT_ID }}
+          private-key: ${{ secrets.VOC_RELEASE_APP_KEY }}
+
+      - name: Find the open release-please branch
+        id: branch
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+        run: |
+          branch=$(gh pr list --repo "${{ github.repository }}" --state open --json headRefName \
+            --jq '[.[] | select(.headRefName | startswith("release-please--branches--main")) | .headRefName] | first // ""')
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.branch.outputs.branch != ''
+        with:
+          token: ${{ steps.token.outputs.token }}
+          ref: ${{ steps.branch.outputs.branch }}
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        if: steps.branch.outputs.branch != ''
+
+      - name: Relock and push when needed
+        if: steps.branch.outputs.branch != ''
+        env:
+          BRANCH: ${{ steps.branch.outputs.branch }}
+        run: |
+          uv lock
+          if ! git diff --quiet -- uv.lock; then
+            git config user.name "voc-ci-release[bot]"
+            git config user.email "voc-ci-release[bot]@users.noreply.github.com"
+            git add uv.lock
+            git commit -m "chore: sync uv.lock for release"
+            git push origin "HEAD:$BRANCH"
+          fi

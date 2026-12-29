@@ -1,0 +1,49 @@
+name: ci
+
+# Self-contained: a public repo can't call a reusable workflow kept in a private one.
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        python: ['3.11', '3.14']
+    concurrency:
+      group: gate-${{ matrix.python }}-${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      UV_PYTHON: ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+
+      # --locked fails when uv.lock does not match pyproject.toml, so the lockfile is never stale.
+      - name: uv sync
+        run: uv sync --locked
+
+      - name: ruff
+        run: |
+          uv run ruff format --check .
+          uv run ruff check .
+
+      - name: pytest
+        run: uv run pytest
+
+      - name: build
+        run: uv build
