@@ -6,7 +6,8 @@ from urllib.parse import parse_qsl, urlsplit
 import pytest
 from fake_issuer import CLIENT_ID, CLIENT_SECRET, PERSON, PROJECT, Answer, private_key
 
-from centarisone.core import CoreError, DiscoveryError, IssuerMismatchError
+from centarisone.core import DiscoveryError, HttpStatusError, IssuerMismatchError
+from centarisone.core.errors import FetchUnavailable
 from centarisone.web import (
     AttemptMismatch,
     CallbackIssuerMismatch,
@@ -387,16 +388,32 @@ def test_nothing_listens(settings):
     assert not refused.value.request_sent
 
 
-@pytest.mark.parametrize("path", ["/.well-known/openid-configuration", "/oauth/v2/keys"])
+DISCOVERY, KEYS = "/.well-known/openid-configuration", "/oauth/v2/keys"
+ELSEWHERE = Answer(302, "", {"Location": "/elsewhere"})
+
+
 @pytest.mark.parametrize(
-    "answer",
-    [Answer(503), Answer(302, "", {"Location": "/elsewhere"}), Answer(200, "{}"), Answer(how="drop")],
+    ("path", "answer", "expected"),
+    [
+        (DISCOVERY, Answer(503), FetchUnavailable),
+        (DISCOVERY, ELSEWHERE, HttpStatusError),
+        (DISCOVERY, Answer(200, "{}"), DiscoveryError),
+        (DISCOVERY, Answer(how="drop"), Unavailable),
+        (KEYS, Answer(503), FetchUnavailable),
+        (KEYS, ELSEWHERE, Unavailable),
+        (KEYS, Answer(200, "{}"), Unavailable),
+        (KEYS, Answer(how="drop"), Unavailable),
+    ],
 )
-def test_a_code_is_not_spent_while_the_keys_cannot_be_had(web, issuer, attempt, path, answer, monkeypatch):
+def test_a_code_is_not_spent_while_the_keys_cannot_be_had(
+    web, issuer, attempt, path, answer, expected, monkeypatch
+):
     issuer.answers[path] = answer
-    with pytest.raises(CoreError) as refused:
+    with pytest.raises(expected) as refused:
         web.exchange_code(attempt, "code", "state", issuer.url)
-    assert not getattr(refused.value, "request_sent", False)
+    assert type(refused.value) is expected
+    if isinstance(refused.value, Unavailable):
+        assert not refused.value.request_sent
     assert issuer.token_requests() == []
     assert issuer.sent_to("/elsewhere") == []
 

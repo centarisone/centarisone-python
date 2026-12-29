@@ -211,16 +211,55 @@ def test_lookups_during_a_fetch_take_its_answer(first):
     assert fetch.calls == 3
 
 
+def test_a_hanging_key_endpoint_holds_no_one_for_long(monkeypatch):
+    monkeypatch.setattr("centarisone.core.jwks._WAIT_WHILE_FRESH_SECS", 0.3)
+    clock, fetch, cache = rotating()
+    fetch.results = [Unavailable("TimeoutError")]
+    with ThreadPoolExecutor(8) as pool:
+        leader = pool.submit(cache.find, "made-up-0")
+        assert fetch.started.wait(WAIT)
+        started = time.monotonic()
+        waiters = [pool.submit(cache.find, f"made-up-{i}") for i in range(1, 8)]
+        assert cache.find("a").kid == "a"
+        assert time.monotonic() - started < 0.2
+        # Every other worker is taken, so this one runs when the first waiter has given up.
+        assert pool.submit(cache.find, "a").result(1).kid == "a"
+        errors = [job.exception(1) for job in waiters]
+        assert {type(e) for e in errors} == {Unavailable}
+        assert not any(e.request_sent for e in errors)
+        assert not leader.done()
+        clock.now += 60
+        fetch.go_on.set()
+        assert isinstance(leader.exception(WAIT), Unavailable)
+    assert fetch.calls == 2
+
+    clock.now += 9.9
+    with pytest.raises(UnknownKidError):
+        cache.find("made-up-8")
+    assert fetch.calls == 2
+    clock.now += 0.2
+    with pytest.raises(Unavailable):
+        cache.find("made-up-8")
+    assert fetch.calls == 3
+
+
+def test_without_a_fresh_set_a_lookup_waits_for_the_whole_fetch(monkeypatch):
+    monkeypatch.setattr("centarisone.core.jwks._WAIT_WHILE_FRESH_SECS", 0.01)
+    fetch = SlowFetch(set_of("a"))
+    cache = CachedJwks(300, fetch)
+    assert {k.kid for k in run_together(fetch, lambda: cache.find("a"), 5)} == {"a"}
+
+
 def test_a_lookup_that_comes_to_the_fetch_just_after_its_end_starts_no_other():
     fetch = SlowFetch(set_of("a"))
     fetch.go_on.set()
     cache = CachedJwks(300, fetch)
     run = cache._flight.run
 
-    def late(fn):
+    def late(fn, wait_secs):
         cache._flight.run = run
         cache.find("a")
-        return run(fn)
+        return run(fn, wait_secs)
 
     cache._flight.run = late
     with pytest.raises(UnknownKidError):

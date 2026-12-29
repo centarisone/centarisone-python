@@ -5,6 +5,8 @@ import json
 
 import jwt as pyjwt
 import pytest
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import padding
 from fake_issuer import CLIENT_ID, PERSON, Answer, b64url, jwk, private_key
 
 from centarisone.core import (
@@ -16,6 +18,7 @@ from centarisone.core import (
     Unavailable,
     verify_signature,
 )
+from centarisone.core.jwt import header_kid
 from centarisone.verify import Forbidden, Resource, Unauthorized, Unexpected, Verifier, VerifyError
 from centarisone.verify import check_permission as check
 from centarisone.verify.authz import decode_response
@@ -208,3 +211,30 @@ def test_a_typ_of_null_is_not_an_absent_one():
     outcome = verify_signature(token, JwkSet.from_dict({"keys": [jwk(private_key(), "a")]}))
     assert outcome.ok
     assert outcome.typ == ("" if "typ" in header else None)
+
+
+@pytest.mark.parametrize("part", [0, 1, 2])
+def test_unused_bits_in_a_segment_are_refused(part):
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    keys = JwkSet.from_dict({"keys": [jwk(private_key(), "a")]})
+    # Header and claims of a length that leaves bits unused, as a 256-byte signature always does.
+    header = {"alg": "RS256", "kid": "a", "x": ""}
+    while len(json.dumps(header)) % 3 == 0:
+        header["x"] += "x"
+    segments = [b64url(json.dumps(header).encode()), b64url(b'{"a": 100}')]
+    signed = ".".join(segments)
+    assert len(segments[1]) % 4 != 0
+    signature = private_key().sign(signed.encode(), padding.PKCS1v15(), hashes.SHA256())
+    segments.append(b64url(signature))
+    assert verify_signature(".".join(segments), keys).ok
+
+    last = segments[part][-1]
+    changed = segments[part][:-1] + alphabet[alphabet.index(last) ^ 1]
+    assert base64.urlsafe_b64decode(changed + "==") == base64.urlsafe_b64decode(segments[part] + "==")
+    segments[part] = changed
+    if part < 2:
+        # Signed as changed, so that only the encoding is wrong.
+        signature = private_key().sign(".".join(segments[:2]).encode(), padding.PKCS1v15(), hashes.SHA256())
+        segments[2] = b64url(signature)
+    assert verify_signature(".".join(segments), keys).outcome == "malformed"
+    assert header_kid(".".join(segments)) is None  # refused here, whatever PyJWT does

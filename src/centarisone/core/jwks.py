@@ -21,6 +21,9 @@ _MAX_CONFIRMED_MISSING = 1000
 _MAX_KID_BYTES = 256
 _UNKNOWN_KID_PAUSE_SECS = 10
 _FAILURE_SHARED_SECS = 1
+# Only for those who wait: the caller that fetches has the time limit of its transport, since a
+# shorter one would take a background thread.
+_WAIT_WHILE_FRESH_SECS = 2
 
 
 def _b64url_to_int(value: str) -> int:
@@ -97,22 +100,24 @@ class CachedJwks:
         # kids already confirmed absent from `_set`, oldest first, so a repeated lookup of the same
         # one within the TTL window is a cache hit (a confirmed miss), not another fetch.
         self._confirmed_missing: dict[str, None] = {}
-        self._unknown_kid_fetch_at: float | None = None
+        self._unknown_kid_ended_at: float | None = None
         self._failure: tuple[float, Exception] | None = None
         self._fetching = False
         self.fetch_count = 0
 
     def find(self, kid: str) -> Jwk:
         """Looks up `kid`. Fetches when the cache is stale or empty, or when `kid` is not in the
-        cached set and no unknown `kid` caused a fetch in the last 10 seconds. While a fetch runs,
-        waits for its answer instead. Raises `UnknownKidError`, or what `fetch` raised."""
+        cached set and no fetch for an unknown `kid` ended in the last 10 seconds. While a fetch
+        runs, waits for its answer instead, at most 2 seconds when the set is fresh. Raises
+        `UnknownKidError`, or what `fetch` raised."""
         if len(kid.encode("utf-8", "surrogatepass")) > _MAX_KID_BYTES:
             raise UnknownKidError(None)
         while True:
             with self._lock:
                 answer, seen = self._answer(kid), self.fetch_count
+                wait_secs = _WAIT_WHILE_FRESH_SECS if self._is_fresh() else None
             if answer is None:
-                (found, fetched), led = self._flight.run(partial(self._refresh, kid, seen))
+                (found, fetched), led = self._flight.run(partial(self._refresh, kid, seen), wait_secs)
                 if not led and not fetched:
                     continue
                 answer = found.find(kid) or UnknownKidError(kid)
@@ -152,10 +157,15 @@ class CachedJwks:
             return failure
         if self._fetching:
             return None
-        asked = self._unknown_kid_fetch_at
-        if fresh and asked is not None and self._clock() < asked + _UNKNOWN_KID_PAUSE_SECS:
+        ended = self._unknown_kid_ended_at
+        if fresh and ended is not None and self._clock() < ended + _UNKNOWN_KID_PAUSE_SECS:
             return UnknownKidError(kid)
         return None
+
+    def _ended(self, for_unknown_kid: bool) -> None:
+        self._fetching = False
+        if for_unknown_kid:
+            self._unknown_kid_ended_at = self._clock()
 
     def _refresh(self, kid: str | None, seen: int) -> tuple[JwkSet, bool]:
         """The set, and whether it was fetched now. `seen` is `fetch_count` when the caller looked."""
@@ -169,8 +179,7 @@ class CachedJwks:
             if answer is not None:
                 raise answer
             now = self._clock()
-            if self._is_fresh():
-                self._unknown_kid_fetch_at = now
+            for_unknown_kid = self._is_fresh()
             self._fetching = True
 
         try:
@@ -179,14 +188,14 @@ class CachedJwks:
                 raise JwksError("the JWKS has no usable key")
         except BaseException as e:
             with self._lock:
-                self._fetching = False
+                self._ended(for_unknown_kid)
                 if isinstance(e, Exception):
                     self._failure = (self._clock(), fresh_copy(e))
             raise
 
         with self._lock:
             # In one step with the new set, or a lookup in between would miss a key that just came.
-            self._fetching = False
+            self._ended(for_unknown_kid)
             self.fetch_count += 1
             self._set = new_set
             self._fetched_at = now

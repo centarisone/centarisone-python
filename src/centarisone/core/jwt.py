@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import binascii
 import re
-from base64 import urlsafe_b64decode
+from base64 import urlsafe_b64decode, urlsafe_b64encode
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -47,18 +47,25 @@ class JwtOutcome:
         return self.outcome == "ok"
 
 
-def _json_object(segment: str) -> dict[str, Any] | None:
+def _decode(segment: str) -> bytes | None:
+    """`None` also when unused last bits are set, since the same token would have many spellings."""
     try:
-        value = parse_json(urlsafe_b64decode(segment + "=" * (-len(segment) % 4)))
+        value = urlsafe_b64decode(segment + "=" * (-len(segment) % 4))
     except binascii.Error:
         return None
+    return value if urlsafe_b64encode(value).rstrip(b"=") == segment.encode() else None
+
+
+def _json_object(segment: str) -> dict[str, Any] | None:
+    decoded = _decode(segment)
+    value = None if decoded is None else parse_json(decoded)
     return value if isinstance(value, dict) else None
 
 
 def _parse(token: str) -> tuple[dict[str, Any], dict[str, Any]] | str:
     """The header and claims, not verified, or the outcome that needs no key to decide."""
     segments = _COMPACT_JWT.match(token) if isinstance(token, str) else None
-    if segments is None:
+    if segments is None or _decode(segments[3]) is None:
         return "malformed"
     header, claims = _json_object(segments[1]), _json_object(segments[2])
     # RFC 7515 4.1.11: an extension that is not understood must be refused, and none is.

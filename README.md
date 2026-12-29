@@ -73,7 +73,7 @@ What your application must do:
 - Give the session a new ID after the sign-in.
 - Store the tokens on the server. The SDK stores nothing and sets no cookie.
 - Let one refresh run at a time for each sign-in, also across processes. Using a refresh token twice ends the whole sign-in. Store the new one first.
-- When `exchange_code` or `refresh` fails with `Unavailable`, look at `request_sent`. `False`: the code or token did not go out, so try again. `True`: it may be used up, and a second use ends the whole sign-in, so the person signs in again.
+- When `exchange_code` or `refresh` fails with `Unavailable`, look at `request_sent`. `False`: the code or token did not go out, so try again. `True`: it may be used up, and a second use ends the whole sign-in, so the person signs in again. Every other `CoreError` comes before the request.
 - Compare `newer.access_claims.sub` with the person who is signed in.
 
 ## Desktop program
