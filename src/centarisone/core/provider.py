@@ -88,13 +88,14 @@ class Provider:
         found = self._found
         return self.issuer_url if found is None else found.issuer
 
-    def keys_for(self, token: str) -> JwkSet:
-        """The key that signed `token`, or an empty set when the issuer does not have it."""
+    def keys_for(self, token: str, *, just_issued: bool = False) -> JwkSet:
+        """The key that signed `token`, or an empty set when the issuer does not have it.
+        `just_issued` is for a token that this process got from the token endpoint itself."""
         kid = header_kid(token)
         if kid is None:
             return JwkSet()
         try:
-            return JwkSet(keys=[self.keys.find(kid)])
+            return JwkSet(keys=[self.keys.find_issued(kid) if just_issued else self.keys.find(kid)])
         except UnknownKidError:
             return JwkSet()
 

@@ -188,5 +188,5 @@ def post_for_tokens(post: Callable[[], tuple[int, str]]) -> TokenAnswer:
 
 
 def check_id_token(provider: Provider, token: str, client_id: str, nonce: str) -> IdClaims:
-    jwks = provider.keys_for(token)
+    jwks = provider.keys_for(token, just_issued=True)
     return verify_id_token(token, jwks, provider.issuer, client_id, nonce, time.time())

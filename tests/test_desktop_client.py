@@ -4,7 +4,7 @@ import json
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from fake_issuer import DESKTOP_CLIENT_ID, PERSON, PROJECT, Answer
+from fake_issuer import DESKTOP_CLIENT_ID, PERSON, PROJECT, Answer, jwk, private_key
 
 from centarisone.core import InvalidArgument
 from centarisone.pkce import (
@@ -151,3 +151,18 @@ def test_what_is_refused_before_any_request(desktop, issuer):
 def test_the_default_scopes(desktop):
     url = desktop.begin_login(REDIRECT).authorize_url
     assert parse_qs(urlsplit(url).query)["scope"] == ["openid email profile offline_access"]
+
+
+def test_a_rotation_during_the_pause_costs_no_code(desktop, issuer):
+    def sign_in():
+        attempt = desktop.begin_login(REDIRECT)
+        callback = issuer.authorize(attempt.authorize_url)
+        return desktop.exchange_code(attempt, callback["code"], callback["state"], callback["iss"])
+
+    issuer.kid = "never-published"
+    for _ in range(2):  # the second one with a set that is fresh
+        with pytest.raises(IdTokenInvalid):
+            sign_in()
+    issuer.published.append(jwk(private_key(), "key-2"))
+    issuer.kid = "key-2"
+    assert sign_in().id_claims.sub == PERSON

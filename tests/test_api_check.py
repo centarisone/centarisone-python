@@ -7,7 +7,7 @@ import jwt as pyjwt
 import pytest
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding
-from fake_issuer import CLIENT_ID, PERSON, Answer, b64url, jwk, private_key
+from fake_issuer import CLIENT_ID, PERSON, PROJECT, Answer, b64url, jwk, private_key
 
 from centarisone.core import (
     DiscoveryError,
@@ -19,7 +19,15 @@ from centarisone.core import (
     verify_signature,
 )
 from centarisone.core.jwt import header_kid
-from centarisone.verify import Forbidden, Resource, Unauthorized, Unexpected, Verifier, VerifyError
+from centarisone.verify import (
+    Forbidden,
+    RejectReason,
+    Resource,
+    Unauthorized,
+    Unexpected,
+    Verifier,
+    VerifyError,
+)
 from centarisone.verify import check_permission as check
 from centarisone.verify.authz import decode_response
 
@@ -238,3 +246,28 @@ def test_unused_bits_in_a_segment_are_refused(part):
         segments[2] = b64url(signature)
     assert verify_signature(".".join(segments), keys).outcome == "malformed"
     assert header_kid(".".join(segments)) is None  # refused here, whatever PyJWT does
+
+
+def test_an_api_keeps_the_pause_for_every_token(issuer):
+    """Anyone can send a token to an API, so a key that is new waits for the pause to end."""
+    verifier = Verifier(issuer.url, PROJECT)
+    verifier.verify_access_token(issuer.access_token(CLIENT_ID, PERSON))
+    issuer.kid = "never-published"
+    with pytest.raises(VerifyError):
+        verifier.verify_access_token(issuer.access_token(CLIENT_ID, PERSON))
+    issuer.published.append(jwk(private_key(), "key-2"))
+    issuer.kid = "key-2"
+    fetches = len(issuer.sent_to("/oauth/v2/keys"))
+    with pytest.raises(VerifyError):
+        verifier.verify_access_token(issuer.access_token(CLIENT_ID, PERSON))
+    assert len(issuer.sent_to("/oauth/v2/keys")) == fetches
+
+
+@pytest.mark.parametrize("name", ["email", "name", "org_id", "roles", "permissions"])
+def test_null_is_a_wrong_type_for_an_optional_claim(issuer, name):
+    segments = issuer.access_token(CLIENT_ID, PERSON).split(".")
+    claims = json.loads(base64.urlsafe_b64decode(segments[1] + "==")) | {name: None}
+    token = pyjwt.encode(claims, private_key(), "RS256", headers={"kid": "key-1", "typ": "at+jwt"})
+    with pytest.raises(VerifyError) as refused:
+        Verifier(issuer.url, PROJECT).verify_access_token(token)
+    assert refused.value.reason == RejectReason.MALFORMED_CLAIMS

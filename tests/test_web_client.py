@@ -1,10 +1,12 @@
 """The web client against a fake issuer on loopback."""
 
 import json
+import time
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import parse_qsl, urlsplit
 
 import pytest
-from fake_issuer import CLIENT_ID, CLIENT_SECRET, PERSON, PROJECT, Answer, private_key
+from fake_issuer import CLIENT_ID, CLIENT_SECRET, PERSON, PROJECT, Answer, jwk, private_key
 
 from centarisone.core import DiscoveryError, HttpStatusError, IssuerMismatchError
 from centarisone.core.errors import FetchUnavailable
@@ -329,6 +331,43 @@ def test_keys_that_fail_after_the_request_say_that_it_was_sent(web, issuer):
     with pytest.raises(Unavailable) as refused:
         web.refresh(tokens.refresh_token)
     assert refused.value.request_sent
+
+
+def rotate(issuer):
+    issuer.published.append(jwk(private_key(), "key-2"))
+    issuer.kid = "key-2"
+
+
+def test_a_slow_key_endpoint_after_a_rotation_costs_no_refresh_token(web, issuer, monkeypatch):
+    monkeypatch.setattr("centarisone.core.jwks._WAIT_WHILE_FRESH_SECS", 0.2)
+    refresh_tokens = [sign_in(web, issuer).refresh_token for _ in range(2)]
+    rotate(issuer)
+    answer = issuer._answer
+
+    def slow(request):
+        if request.path == KEYS:
+            time.sleep(0.6)
+        return answer(request)
+
+    monkeypatch.setattr(issuer, "_answer", slow)
+    with ThreadPoolExecutor(2) as pool:
+        assert [t.access_claims.sub for t in pool.map(web.refresh, refresh_tokens)] == [PERSON] * 2
+
+
+@pytest.mark.parametrize("call", ["exchange_code", "refresh", "client_credentials"])
+def test_a_rotation_during_the_pause_costs_no_code(web, issuer, call):
+    tokens = sign_in(web, issuer)
+    issuer.kid = "never-published"
+    with pytest.raises(VerifyError):
+        web.client_credentials()
+    fetches = len(issuer.sent_to(KEYS))
+    rotate(issuer)
+    {
+        "exchange_code": lambda: sign_in(web, issuer),
+        "refresh": lambda: web.refresh(tokens.refresh_token),
+        "client_credentials": web.client_credentials,
+    }[call]()
+    assert len(issuer.sent_to(KEYS)) == fetches + 1
 
 
 def test_a_used_code_and_a_used_refresh_token(web, issuer):

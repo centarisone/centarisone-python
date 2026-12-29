@@ -108,22 +108,45 @@ class CachedJwks:
     def find(self, kid: str) -> Jwk:
         """Looks up `kid`. Fetches when the cache is stale or empty, or when `kid` is not in the
         cached set and no fetch for an unknown `kid` ended in the last 10 seconds. While a fetch
-        runs, waits for its answer instead, at most 2 seconds when the set is fresh. Raises
-        `UnknownKidError`, or what `fetch` raised."""
+        runs, waits for its answer instead, but with a fresh set not for one that has run for 2
+        seconds. Raises `UnknownKidError`, or what `fetch` raised."""
         if len(kid.encode("utf-8", "surrogatepass")) > _MAX_KID_BYTES:
             raise UnknownKidError(None)
         while True:
             with self._lock:
                 answer, seen = self._answer(kid), self.fetch_count
-                wait_secs = _WAIT_WHILE_FRESH_SECS if self._is_fresh() else None
+                limit_secs = _WAIT_WHILE_FRESH_SECS if self._is_fresh() else None
             if answer is None:
-                (found, fetched), led = self._flight.run(partial(self._refresh, kid, seen), wait_secs)
+                (found, fetched), led = self._flight.run(partial(self._refresh, kid, seen), limit_secs)
                 if not led and not fetched:
                     continue
                 answer = found.find(kid) or UnknownKidError(kid)
             if isinstance(answer, Exception):
                 raise answer
             return answer
+
+    def find_issued(self, kid: str) -> Jwk:
+        """For a token that just came from the token endpoint. Its code or refresh token is used up
+        and nobody else can put a made-up `kid` there, so this waits for as long as a fetch takes,
+        and asks again without a pause. Never for a token that somebody sends to an API."""
+        if len(kid.encode("utf-8", "surrogatepass")) > _MAX_KID_BYTES:
+            raise UnknownKidError(None)
+        # The first fetch can be one that began before the token was signed; the second cannot.
+        for _ in range(2):
+            with self._lock:
+                jwk = self._set.find(kid) if self._is_fresh() else None
+                failure = self._recent_failure()
+            if jwk is not None:
+                return jwk
+            if failure is not None:
+                raise failure
+            (found, _), led = self._flight.run(partial(self._refresh, None, None))
+            jwk = found.find(kid)
+            if jwk is not None:
+                return jwk
+            if led:
+                break
+        raise UnknownKidError(kid)
 
     def warm(self) -> None:
         """Fetches the set when there is no fresh one."""
@@ -159,7 +182,8 @@ class CachedJwks:
             return None
         ended = self._unknown_kid_ended_at
         if fresh and ended is not None and self._clock() < ended + _UNKNOWN_KID_PAUSE_SECS:
-            return UnknownKidError(kid)
+            # After a failed fetch nobody knows whether the issuer has this key.
+            return UnknownKidError(kid) if self._failure is None else fresh_copy(self._failure[1])
         return None
 
     def _ended(self, for_unknown_kid: bool) -> None:
@@ -167,11 +191,12 @@ class CachedJwks:
         if for_unknown_kid:
             self._unknown_kid_ended_at = self._clock()
 
-    def _refresh(self, kid: str | None, seen: int) -> tuple[JwkSet, bool]:
-        """The set, and whether it was fetched now. `seen` is `fetch_count` when the caller looked."""
+    def _refresh(self, kid: str | None, seen: int | None) -> tuple[JwkSet, bool]:
+        """The set, and whether it was fetched now. `seen` is `fetch_count` when the caller looked,
+        or `None` to fetch in any case."""
         with self._lock:
             # A fetch that ended between the caller's look and this one has the answer.
-            if self.fetch_count != seen:
+            if seen is not None and self.fetch_count != seen:
                 return self._set, False
             answer = self._recent_failure() if kid is None else self._answer(kid)
             if isinstance(answer, Jwk | UnknownKidError):

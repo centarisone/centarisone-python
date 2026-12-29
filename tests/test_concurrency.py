@@ -1,10 +1,10 @@
 import json
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 
 import pytest
-from fake_issuer import CLIENT_ID, PERSON, PROJECT
+from fake_issuer import CLIENT_ID, PERSON, PROJECT, Answer, jwk, private_key
 
 from centarisone.core import CachedJwks, HttpTransport, Jwk, JwksError, JwkSet, Unavailable, UnknownKidError
 from centarisone.core.provider import Provider
@@ -234,13 +234,46 @@ def test_a_hanging_key_endpoint_holds_no_one_for_long(monkeypatch):
     assert fetch.calls == 2
 
     clock.now += 9.9
-    with pytest.raises(UnknownKidError):
+    with pytest.raises(Unavailable):
         cache.find("made-up-8")
     assert fetch.calls == 2
     clock.now += 0.2
     with pytest.raises(Unavailable):
         cache.find("made-up-8")
     assert fetch.calls == 3
+
+
+def test_a_queue_of_made_up_kids_does_not_wait_one_after_the_other(monkeypatch):
+    monkeypatch.setattr("centarisone.core.jwks._WAIT_WHILE_FRESH_SECS", 0.4)
+    _, fetch, cache = rotating()
+    with ThreadPoolExecutor(8) as pool:
+        started = time.monotonic()
+        made_up = [pool.submit(cache.find, f"made-up-{i}") for i in range(100)]
+        assert pool.submit(cache.find, "a").result(WAIT).kid == "a"
+        assert time.monotonic() - started < 0.8
+        done, fetching = wait(made_up, 1)
+        assert len(fetching) == 1
+        assert {type(job.exception()) for job in done} == {Unavailable}
+        fetch.go_on.set()
+    assert fetch.calls == 2
+
+
+@pytest.mark.parametrize("has_key", [True, False])
+def test_an_issued_token_is_looked_up_in_a_fetch_that_began_after_it(has_key):
+    """The running fetch began before the rotation, so its answer does not settle anything."""
+    _, fetch, cache = rotating()
+    fetch.results = [set_of("a"), set_of("a"), set_of("a", "b") if has_key else set_of("a")]
+    with ThreadPoolExecutor(4) as pool:
+        made_up = pool.submit(cache.find, "made-up")
+        assert fetch.started.wait(WAIT)
+        issued = [pool.submit(cache.find_issued, "b") for _ in range(3)]
+        time.sleep(0.1)
+        fetch.go_on.set()
+        assert isinstance(made_up.exception(WAIT), UnknownKidError)
+        errors = [job.exception(WAIT) for job in issued]
+    assert [e is None for e in errors] == [has_key] * 3
+    assert fetch.calls >= 3
+    assert fetch.most == 1
 
 
 def test_without_a_fresh_set_a_lookup_waits_for_the_whole_fetch(monkeypatch):
@@ -284,7 +317,7 @@ def test_a_set_without_a_key_is_a_failed_fetch_and_keeps_the_old_one():
         cache.find("b")
     assert cache.find("a").kid == "a"
     clock.now += 2
-    with pytest.raises(UnknownKidError):
+    with pytest.raises(JwksError):
         cache.find("b")
     clock.now += 10
     assert cache.find("b").kid == "b"
@@ -373,3 +406,23 @@ def test_a_token_check_with_fresh_keys_does_not_touch_discovery(issuer):
         finally:
             hang.set()
         assert slow.result(WAIT) is not old
+
+
+def test_a_failed_fetch_never_makes_a_good_token_a_refused_one(issuer):
+    clock = Clock()
+    verifier = Verifier(issuer.url, PROJECT)
+    verifier._provider = Provider(issuer.url, HttpTransport().get, clock)
+    verifier.verify_access_token(issuer.access_token(CLIENT_ID, PERSON))
+    issuer.published.append(jwk(private_key(), "key-2"))
+    issuer.kid = "key-2"
+    issuer.answers["/oauth/v2/keys"] = Answer(500)
+    token, start = issuer.access_token(CLIENT_ID, PERSON), clock.now
+    for at, fetches in [(0, 2), (5, 2), (11, 3)]:
+        clock.now = start + at
+        with pytest.raises(Unavailable):
+            verifier.verify_access_token(token)
+        assert len(issuer.sent_to("/oauth/v2/keys")) == fetches
+
+    del issuer.answers["/oauth/v2/keys"]
+    clock.now = start + 22
+    assert verifier.verify_access_token(token).sub == PERSON

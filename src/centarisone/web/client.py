@@ -265,7 +265,7 @@ class WebClient:
 
     def _check_access_token(self, token: str, subject: str | None = None) -> AccessClaims:
         with after_sending():
-            jwks = self._provider.keys_for(token)
+            jwks = self._provider.keys_for(token, just_issued=True)
         claims = verify_with_jwks(token, jwks, self._provider.issuer, self._project_number, time.time())
         if claims.client_id != self._client_id:
             raise VerifyError(RejectReason.WRONG_CLIENT)
