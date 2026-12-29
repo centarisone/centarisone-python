@@ -109,14 +109,14 @@ def test_state_check_matches_spec_fixture(case):
 
     if case["expect_outcome"] == "state_mismatch":
         with pytest.raises(StateMismatch):
-            client.exchange_code(attempt, "some-code", case["returned_state"])
+            client.exchange_code(attempt, "some-code", case["returned_state"], ISSUER)
         assert not any(url.endswith("/oauth/v2/token") for url in http.calls), (
             f"case {case['name']!r}: token endpoint must not be called on a state mismatch"
         )
     else:
         assert case["expect_outcome"] == "proceeds", f"case {case['name']!r}: unknown expect_outcome"
         try:
-            client.exchange_code(attempt, "some-code", case["returned_state"])
+            client.exchange_code(attempt, "some-code", case["returned_state"], ISSUER)
         except StateMismatch:
             pytest.fail(f"case {case['name']!r}: exchange_code raised StateMismatch on a matching state")
         except PkceError:
@@ -177,7 +177,7 @@ def test_state_mismatch_is_rejected_before_any_token_endpoint_call():
     attempt = client.begin_login("http://127.0.0.1:0/callback", ["openid"])
 
     with pytest.raises(StateMismatch):
-        client.exchange_code(attempt, "some-code", "not-the-right-state")
+        client.exchange_code(attempt, "some-code", "not-the-right-state", ISSUER)
 
     # The only call so far is the discovery fetch at construction time: the JWKS itself is
     # fetched lazily, on the first `find`: never a POST to the token endpoint.
@@ -195,7 +195,7 @@ def test_matching_state_and_nonce_succeeds():
     # this test exercises the real verification path end to end.
     attempt.nonce = attempt_nonce_placeholder
 
-    tokens = client.exchange_code(attempt, "some-code", attempt.state)
+    tokens = client.exchange_code(attempt, "some-code", attempt.state, ISSUER)
     assert tokens.access_token == "at_abc"
 
 
@@ -205,7 +205,7 @@ def test_nonce_mismatch_is_rejected():
     attempt = client.begin_login("http://127.0.0.1:0/callback", ["openid"])
 
     with pytest.raises(NonceMismatch):
-        client.exchange_code(attempt, "some-code", attempt.state)
+        client.exchange_code(attempt, "some-code", attempt.state, ISSUER)
 
 
 def test_login_attempt_and_token_set_never_repr_secrets():
@@ -219,7 +219,7 @@ def test_login_attempt_and_token_set_never_repr_secrets():
     assert attempt.code_verifier not in rep
 
     attempt.nonce = "whatever"
-    tokens = client.exchange_code(attempt, "some-code", attempt.state)
+    tokens = client.exchange_code(attempt, "some-code", attempt.state, ISSUER)
     token_rep = repr(tokens)
     assert tokens.access_token not in token_rep
     assert tokens.id_token not in token_rep

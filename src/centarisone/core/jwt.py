@@ -11,19 +11,20 @@ Only PyJWT's signature layer is used, because its claim checks differ from versi
 
 from __future__ import annotations
 
-import base64
+import binascii
+import re
+from base64 import urlsafe_b64decode
 from dataclasses import dataclass, field
 from typing import Any
 
 import jwt as pyjwt
-from cryptography.hazmat.primitives.asymmetric import rsa
 
-from .jwks import Jwk, JwkSet
+from .jwks import JwkSet
 from .text import parse_json
 
 _SUPPORTED_ALG = "RS256"
-# PyJWT lets a UnicodeError (a ValueError) and a RecursionError through for a hostile token.
-_UNREADABLE = (pyjwt.exceptions.PyJWTError, ValueError, RecursionError)
+# `\Z`, since `$` lets a line break at the end through.
+_COMPACT_JWT = re.compile(r"([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]*)\Z")
 
 
 @dataclass(frozen=True)
@@ -46,60 +47,55 @@ class JwtOutcome:
         return self.outcome == "ok"
 
 
-def header_kid(token: str) -> str | None:
-    """Reads the `kid` out of a token's header without checking anything else. A caller uses
-    this to decide which key to fetch (e.g. through `CachedJwks.find`) before calling
-    `verify_signature` with a set containing just that key."""
+def _json_object(segment: str) -> dict[str, Any] | None:
     try:
-        header = pyjwt.get_unverified_header(token)
-    except _UNREADABLE:
+        value = parse_json(urlsafe_b64decode(segment + "=" * (-len(segment) % 4)))
+    except binascii.Error:
         return None
-    kid = header.get("kid")
-    return kid if isinstance(kid, str) else None
+    return value if isinstance(value, dict) else None
 
 
-def _b64url_to_int(value: str) -> int:
-    padded = value + "=" * (-len(value) % 4)
-    return int.from_bytes(base64.urlsafe_b64decode(padded), "big")
+def _parse(token: str) -> tuple[dict[str, Any], dict[str, Any]] | str:
+    """The header and claims, not verified, or the outcome that needs no key to decide."""
+    segments = _COMPACT_JWT.match(token) if isinstance(token, str) else None
+    if segments is None:
+        return "malformed"
+    header, claims = _json_object(segments[1]), _json_object(segments[2])
+    # RFC 7515 4.1.11: an extension that is not understood must be refused, and none is.
+    if header is None or claims is None or "crit" in header:
+        return "malformed"
+    if not isinstance(header.get("kid", ""), str):
+        return "malformed"
+    return (header, claims) if header.get("alg") == _SUPPORTED_ALG else "unsupported_alg"
 
 
-def _rsa_public_key(jwk: Jwk) -> rsa.RSAPublicKey:
-    n = _b64url_to_int(jwk.n)
-    e = _b64url_to_int(jwk.e)
-    return rsa.RSAPublicNumbers(e, n).public_key()
+def header_kid(token: str) -> str | None:
+    """Reads the `kid` out of a token's header. A caller uses this to decide which key to fetch
+    (e.g. through `CachedJwks.find`) before calling `verify_signature` with a set containing just
+    that key. `None` when no key could make the token valid, so that it never causes a fetch."""
+    parsed = _parse(token)
+    return None if isinstance(parsed, str) else parsed[0].get("kid")
 
 
 def verify_signature(token: str, jwks: JwkSet) -> JwtOutcome:
-    try:
-        header = pyjwt.get_unverified_header(token)
-    except _UNREADABLE:
-        return JwtOutcome(outcome="malformed")
+    parsed = _parse(token)
+    if isinstance(parsed, str):
+        return JwtOutcome(outcome=parsed)
+    header, claims = parsed
 
-    if header.get("alg") != _SUPPORTED_ALG:
-        return JwtOutcome(outcome="unsupported_alg")
-
-    typ = header.get("typ")
     kid = header.get("kid")
-    if not isinstance(kid, str):
-        return JwtOutcome(outcome="unknown_kid")
-
-    jwk = jwks.find(kid)
+    jwk = jwks.find(kid) if kid is not None else None
     if jwk is None:
         return JwtOutcome(outcome="unknown_kid")
 
     try:
-        public_key = _rsa_public_key(jwk)
-    except (ValueError, TypeError):
-        return JwtOutcome(outcome="malformed")
-
-    try:
-        payload = pyjwt.PyJWS().decode(token, key=public_key, algorithms=[_SUPPORTED_ALG])
+        pyjwt.PyJWS().decode(token, key=jwk.public_key(), algorithms=[_SUPPORTED_ALG])
     except pyjwt.exceptions.InvalidSignatureError:
         return JwtOutcome(outcome="bad_signature")
-    except _UNREADABLE:
+    except (pyjwt.exceptions.PyJWTError, ValueError):
         return JwtOutcome(outcome="malformed")
 
-    claims = parse_json(payload)
-    if not isinstance(claims, dict):
-        return JwtOutcome(outcome="malformed")
+    typ = header.get("typ")
+    # A `typ` that is there but is no text must not look like an absent one.
+    typ = typ if isinstance(typ, str) or "typ" not in header else ""
     return JwtOutcome(outcome="ok", kid=kid, typ=typ, claims=claims)

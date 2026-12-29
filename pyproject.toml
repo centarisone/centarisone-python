@@ -6,7 +6,7 @@ readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
-dependencies = ["pyjwt[crypto]>=2.9"]
+dependencies = ["pyjwt[crypto]>=2.12"]
 classifiers = ["Private :: Do Not Upload", "Typing :: Typed"]
 
 [dependency-groups]

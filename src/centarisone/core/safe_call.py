@@ -13,7 +13,7 @@ T = TypeVar("T")
 
 def safe_call(fn: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
     """Any failure becomes `Unavailable` with only the name of its type, because the original can
-    hold the request with its secrets."""
+    hold the request with its secrets. Whether the request went out is then not known."""
     try:
         return fn(*args, **kwargs)
     except CentarisoneError:

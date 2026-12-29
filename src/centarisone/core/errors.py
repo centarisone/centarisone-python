@@ -4,8 +4,19 @@ secret or the body of an answer."""
 from __future__ import annotations
 
 
+def fresh_copy(error: Exception) -> Exception:
+    """The same type and message for another thread, without the traceback and context of the first."""
+    try:
+        copy = type(error).__new__(type(error), *error.args)
+        copy.args = error.args
+        copy.__dict__.update({k: v for k, v in vars(error).items() if k != "__notes__"})
+    except Exception:
+        return Unavailable(type(error).__name__, request_sent=False)
+    return copy
+
+
 class CentarisoneError(Exception):
-    """Base for every exception this SDK raises."""
+    """Base for every exception this SDK raises. A callback handler can catch this one."""
 
 
 class InvalidArgument(CentarisoneError, ValueError):
@@ -63,10 +74,12 @@ class AnswerTooLarge(CoreError):
 
 class Unavailable(CoreError):
     """Centarisone cannot be reached, or answered with 429 or 5xx. `status` is `None` when there
-    was no answer."""
+    was no answer. `request_sent` says whether the request with the code or refresh token went out:
+    when it did not, the call can be made again; when it did, the person signs in again."""
 
-    def __init__(self, detail: str, status: int | None = None) -> None:
+    def __init__(self, detail: str, status: int | None = None, *, request_sent: bool = True) -> None:
         self.status: int | None = status
+        self.request_sent = request_sent
         Exception.__init__(self, f"centarisone is unavailable: {detail}")
 
 
@@ -77,11 +90,19 @@ class FetchUnavailable(Unavailable, HttpStatusError):
 
     def __init__(self, url: str, status: int) -> None:
         self.url = url
-        Unavailable.__init__(self, f"status {status}", status)
+        Unavailable.__init__(self, f"status {status}", status, request_sent=False)
 
 
 class SignInError(CentarisoneError):
-    """Base for every failure of a sign-in, a refresh, a revoke or a sign-out."""
+    """Base for what only a sign-in client raises. It does not cover a refused access token
+    (`VerifyError`) or a `CoreError` such as `Unavailable`; `CentarisoneError` covers all."""
+
+
+class AttemptMismatch(SignInError):
+    """The attempt was made for another issuer or `client_id`. No request was made."""
+
+    def __init__(self) -> None:
+        super().__init__("the attempt was made for another client")
 
 
 class StateMismatch(SignInError):
@@ -93,10 +114,10 @@ class StateMismatch(SignInError):
 
 
 class CallbackIssuerMismatch(SignInError):
-    """RFC 9207: the callback's `iss` is not the configured issuer. No request was made."""
+    """RFC 9207: the callback's `iss` is missing, or not the configured issuer. No request was made."""
 
     def __init__(self) -> None:
-        super().__init__("the callback came from another issuer")
+        super().__init__("the callback has no iss, or that of another issuer")
 
 
 class InvalidGrant(SignInError):

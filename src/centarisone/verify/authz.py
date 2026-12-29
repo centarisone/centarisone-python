@@ -4,17 +4,18 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
 from centarisone.core.errors import CentarisoneError
 from centarisone.core.http import MAX_ANSWER_BYTES, HttpPostJsonBearer
+from centarisone.core.provider import checked_issuer
 from centarisone.core.safe_call import safe_call
 from centarisone.core.text import parse_json
 
-# RFC 6750 section 2.1. Anything else cannot be a token, and must not reach a header.
-_BEARER_TOKEN = re.compile(r"[A-Za-z0-9._~+/-]+=*")
+# Anything else cannot be a token, and must not reach a header.
+_VISIBLE_ASCII = re.compile(r"[!-~]+")
 
 
 class Reason(StrEnum):
@@ -28,10 +29,15 @@ class Reason(StrEnum):
 
 @dataclass(frozen=True)
 class Decision:
+    """Read `allowed`. The decision itself is not a condition, so a denial cannot pass for a yes."""
+
     allowed: bool
     reason: Reason
-    # The role key or policy name, when `reason` is `role` or `policy`.
+    # The role key or policy name. `None` for `no_grant`.
     by: str | None = None
+
+    def __bool__(self) -> bool:
+        raise TypeError("a Decision is not a condition: read decision.allowed")
 
 
 @dataclass(frozen=True)
@@ -41,7 +47,7 @@ class Resource:
 
     kind: str
     id: str
-    attributes: dict[str, Any]
+    attributes: dict[str, Any] = field(default_factory=dict)
 
 
 class CheckError(CentarisoneError):
@@ -84,15 +90,23 @@ def decode_response(status: int, body: str) -> Decision:
         raise Unexpected(status, "the answer is too large")
 
     envelope = parse_json(body)
-    data = envelope.get("data") if isinstance(envelope, dict) else None
+    if not isinstance(envelope, dict) or (envelope.get("type"), envelope.get("code")) != (
+        "success",
+        "success",
+    ):
+        raise Unexpected(status, "not the envelope of a success")
+    data = envelope.get("data")
     if not isinstance(data, dict):
         raise Unexpected(status, "no decision in the envelope")
 
     allowed, reason, by = data.get("allowed"), data.get("reason"), data.get("by")
-    if not isinstance(allowed, bool) or reason not in list(Reason) or not isinstance(by, str | None):
+    if not isinstance(allowed, bool) or reason not in list(Reason):
         raise Unexpected(status, "the decision does not parse")
+    if allowed != (reason in (Reason.ROLE, Reason.POLICY)):
+        raise Unexpected(status, "the decision contradicts its reason")
 
-    return Decision(allowed=allowed, reason=Reason(reason), by=by)
+    named = isinstance(by, str) and reason != Reason.NO_GRANT
+    return Decision(allowed=allowed, reason=Reason(reason), by=by if named else None)
 
 
 def check_permission(
@@ -100,21 +114,20 @@ def check_permission(
     issuer_url: str,
     access_token: str,
     permission: str,
-    resource: Resource,
-    context: dict[str, Any],
+    resource: Resource | None = None,
+    context: dict[str, Any] | None = None,
 ) -> Decision:
-    """POSTs to `<issuer_url>/api/v1/authz/check`. `issuer_url` has no trailing slash
-    requirement. `HttpTransport().post_json_bearer` is a ready first argument. Raises a
+    """POSTs to `<issuer_url>/api/v1/authz/check`. `issuer_url` is `https`, except on this
+    machine. `HttpTransport().post_json_bearer` is a ready first argument. Raises a
     `CheckError`, or `Unavailable` when there was no answer."""
-    if not _BEARER_TOKEN.fullmatch(access_token):
+    issuer = checked_issuer(issuer_url)
+    if not isinstance(access_token, str) or not _VISIBLE_ASCII.fullmatch(access_token):
         raise Unauthorized
-    body = json.dumps(
-        {
-            "permission": permission,
-            "resource": {"type": resource.kind, "id": resource.id, "attributes": resource.attributes},
-            "context": context,
-        }
-    )
-    url = f"{issuer_url.rstrip('/')}/api/v1/authz/check"
-    status, resp_body = safe_call(http_post_json_bearer, url, access_token, body)
+    request: dict[str, Any] = {"permission": permission}
+    if resource is not None:
+        request["resource"] = {"type": resource.kind, "id": resource.id, "attributes": resource.attributes}
+    if context is not None:
+        request["context"] = context
+    url = f"{issuer}/api/v1/authz/check"
+    status, resp_body = safe_call(http_post_json_bearer, url, access_token, json.dumps(request))
     return decode_response(status, resp_body)

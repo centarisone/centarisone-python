@@ -72,6 +72,7 @@ class FakeIssuer:
         self.id_typ, self.access_typ = "JWT", "at+jwt"
         self.codes, self.refresh_tokens, self.revoked = {}, {}, []
         self.document_changes = {}
+        self.same_refresh_token = False
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -206,7 +207,11 @@ class FakeIssuer:
             scope = self.refresh_tokens.pop(form["refresh_token"], None)
             if scope is None:
                 return self._json({"error": "invalid_grant"}, 400)
-            return self._tokens(client_id, scope, None)
+            answer = self._tokens(client_id, scope, None)
+            if self.same_refresh_token:
+                body = json.loads(answer.body) | {"refresh_token": form["refresh_token"]}
+                return self._json(body)
+            return answer
         asked = self.codes.pop(form["code"], None)
         challenge = b64url(hashlib.sha256(form["code_verifier"].encode()).digest())
         if asked is None or (asked["client_id"], asked["redirect_uri"], asked["code_challenge"]) != (
@@ -243,7 +248,7 @@ class FakeIssuer:
             "sid": "sid0000000000000000001",
             "nonce": nonce,
             "email": "person@example.com",
-            "organizations": [{"organization_number": "2000000000000001"}],
+            "organizations": [{"organization_number": "2000000000000001", "slug": "one", "name": "One"}],
         }
         return self.sign(claims | self.id_changes, self.id_typ)
 

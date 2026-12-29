@@ -4,6 +4,7 @@ import json
 from urllib.parse import parse_qsl, urlsplit
 
 import pytest
+from fake_issuer import jwk, private_key
 from vectors import vector_params
 
 from centarisone._sign_in import post_for_tokens
@@ -41,7 +42,9 @@ class Wire:
 
     def get(self, url):
         self.calls.append((url,))
-        return 200, json.dumps({"keys": []} if url.endswith("/keys") else self.document)
+        return 200, json.dumps(
+            {"keys": [jwk(private_key(), "a")]} if url.endswith("/keys") else self.document
+        )
 
     def post(self, *args):
         self.calls.append(args)

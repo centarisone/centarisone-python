@@ -6,8 +6,9 @@ from urllib.parse import parse_qsl, urlsplit
 import pytest
 from fake_issuer import CLIENT_ID, CLIENT_SECRET, PERSON, PROJECT, Answer, private_key
 
-from centarisone.core import DiscoveryError, HttpStatusError, IssuerMismatchError
+from centarisone.core import CoreError, DiscoveryError, IssuerMismatchError
 from centarisone.web import (
+    AttemptMismatch,
     CallbackIssuerMismatch,
     IdTokenInvalid,
     InvalidArgument,
@@ -16,6 +17,7 @@ from centarisone.web import (
     LoginAttempt,
     MissingEndpoint,
     MissingIdToken,
+    Organization,
     StateMismatch,
     Unavailable,
     UnexpectedAnswer,
@@ -58,7 +60,7 @@ def test_a_whole_sign_in(web, issuer, settings):
     other = WebClient(**settings)
     tokens = other.exchange_code(LoginAttempt.from_dict(json.loads(stored)), **callback)
     assert tokens.access_claims.sub == tokens.id_claims.sub == PERSON
-    assert tokens.id_claims.organizations == [{"organization_number": "2000000000000001"}]
+    assert tokens.id_claims.organizations == [Organization("2000000000000001", "one", "One")]
     assert tokens.expires_in == 900
     [sent] = issuer.token_requests()
     assert sent.form == {
@@ -121,6 +123,7 @@ def test_client_credentials_for_another_subject(web, issuer):
         {"issuer_url": "http://auth.example.com"},
         {"issuer_url": "auth.example.com"},
         {"issuer_url": ""},
+        {"issuer_url": "https://user:password@auth.example.com"},
     ],
 )
 def test_wrong_settings_are_refused_before_any_request(issuer, settings, wrong):
@@ -151,27 +154,62 @@ def test_wrong_options_are_refused_before_any_request(web, issuer, options):
     assert issuer.requests == []
 
 
-ATTEMPT = LoginAttempt("state", "nonce", "v" * 43, "https://app.example.com/callback", "https://x")
+def made_for(issuer_url, state="state", client_id=CLIENT_ID):
+    redirect = "https://app.example.com/callback"
+    return LoginAttempt(state, "nonce", "v" * 43, redirect, "https://x", issuer_url, client_id)
+
+
+ATTEMPT = made_for("https://auth.example.com")
+
+
+@pytest.fixture
+def attempt(issuer):
+    return made_for(issuer.url)
 
 
 @pytest.mark.parametrize("state", ["", "other", "stat\u00e9", "\udc80", None])
-def test_a_wrong_state_sends_nothing(web, issuer, state):
+def test_a_wrong_state_sends_nothing(web, issuer, attempt, state):
     with pytest.raises(StateMismatch):
-        web.exchange_code(ATTEMPT, "code", state)
+        web.exchange_code(attempt, "code", state, issuer.url)
+    with pytest.raises(StateMismatch):
+        web.check_callback(attempt, state, issuer.url)
     assert issuer.requests == []
 
 
 def test_an_empty_state_on_both_sides_is_refused(web, issuer):
-    attempt = LoginAttempt("", "nonce", "v" * 43, "https://app.example.com/callback", "https://x")
     with pytest.raises(StateMismatch):
-        web.exchange_code(attempt, "code", "")
+        web.exchange_code(made_for(issuer.url, state=""), "code", "", issuer.url)
     assert issuer.requests == []
 
 
-@pytest.mark.parametrize("iss", ["", "https://evil.example.com"])
-def test_a_callback_of_another_issuer_sends_nothing(web, issuer, iss):
+@pytest.mark.parametrize("iss", [None, "", "https://evil.example.com"])
+def test_a_callback_of_another_issuer_sends_nothing(web, issuer, attempt, iss):
     with pytest.raises(CallbackIssuerMismatch):
-        web.exchange_code(ATTEMPT, "code", "state", iss)
+        web.exchange_code(attempt, "code", "state", iss)
+    with pytest.raises(CallbackIssuerMismatch):
+        web.check_callback(attempt, "state", iss)
+    assert issuer.requests == []
+
+
+@pytest.mark.parametrize("code", ["", " ", None, "\udc80"])
+def test_an_empty_code_sends_nothing(web, issuer, attempt, code):
+    with pytest.raises(InvalidArgument):
+        web.exchange_code(attempt, code, "state", issuer.url)
+    assert issuer.requests == []
+
+
+def test_an_attempt_of_another_client_sends_nothing(web, issuer):
+    for other in (made_for(issuer.url, client_id="other"), made_for("https://auth.example.com")):
+        with pytest.raises(AttemptMismatch):
+            web.exchange_code(other, "code", "state", issuer.url)
+        with pytest.raises(AttemptMismatch):
+            web.check_callback(other, "state", issuer.url)
+    assert issuer.requests == []
+
+
+def test_a_callback_with_an_error_is_checked_without_a_request(web, issuer, attempt):
+    web.check_callback(attempt, "state", issuer.url)
+    web.check_callback(attempt, "state", issuer.url + "/")
     assert issuer.requests == []
 
 
@@ -183,7 +221,16 @@ def test_empty_tokens_send_nothing(web, issuer):
     assert issuer.requests == []
 
 
-@pytest.mark.parametrize("stored", [{}, None, ATTEMPT.to_dict() | {"nonce": ""}, {"state": "state"}])
+@pytest.mark.parametrize(
+    "stored",
+    [
+        {},
+        None,
+        ATTEMPT.to_dict() | {"nonce": ""},
+        {"state": "state"},
+        {k: v for k, v in ATTEMPT.to_dict().items() if k != "issuer"},
+    ],
+)
 def test_a_broken_stored_attempt_is_refused(stored):
     with pytest.raises(InvalidArgument):
         LoginAttempt.from_dict(stored)
@@ -267,6 +314,22 @@ def test_a_refresh_without_a_new_refresh_token(web, issuer):
         web.refresh(tokens.refresh_token)
 
 
+def test_a_refresh_that_gives_the_old_refresh_token_back(web, issuer):
+    tokens = sign_in(web, issuer)
+    issuer.same_refresh_token = True
+    with pytest.raises(UnexpectedAnswer):
+        web.refresh(tokens.refresh_token)
+
+
+def test_keys_that_fail_after_the_request_say_that_it_was_sent(web, issuer):
+    tokens = sign_in(web, issuer)
+    issuer.kid = "key-2"
+    issuer.answers["/oauth/v2/keys"] = Answer(503)
+    with pytest.raises(Unavailable) as refused:
+        web.refresh(tokens.refresh_token)
+    assert refused.value.request_sent
+
+
 def test_a_used_code_and_a_used_refresh_token(web, issuer):
     attempt = web.begin_login()
     callback = issuer.authorize(attempt.authorize_url)
@@ -299,18 +362,19 @@ FAILURES = {
 
 @pytest.mark.parametrize("failure", FAILURES)
 @pytest.mark.parametrize("call", ["exchange_code", "refresh", "revoke", "client_credentials"])
-def test_every_credential_is_sent_exactly_once(web, issuer, call, failure):
+def test_every_credential_is_sent_exactly_once(web, issuer, attempt, call, failure):
     answer, expected = FAILURES[failure]
     path = REVOKE if call == "revoke" else TOKEN
     issuer.answers[path] = answer
     calls = {
-        "exchange_code": lambda: web.exchange_code(ATTEMPT, "code", "state"),
+        "exchange_code": lambda: web.exchange_code(attempt, "code", "state", issuer.url),
         "refresh": lambda: web.refresh("rt"),
         "revoke": lambda: web.revoke("rt"),
         "client_credentials": web.client_credentials,
     }
-    with pytest.raises(expected):
+    with pytest.raises(expected) as refused:
         calls[call]()
+    assert getattr(refused.value, "request_sent", True)
     assert len(issuer.sent_to(path)) == 1
     assert issuer.sent_to("/elsewhere") == []
 
@@ -320,23 +384,26 @@ def test_nothing_listens(settings):
     with pytest.raises(Unavailable) as refused:
         web.begin_login()
     assert refused.value.status is None
+    assert not refused.value.request_sent
 
 
 @pytest.mark.parametrize("path", ["/.well-known/openid-configuration", "/oauth/v2/keys"])
 @pytest.mark.parametrize(
-    ("answer", "expected"),
-    [(Answer(503), Unavailable), (Answer(302, "", {"Location": "/elsewhere"}), HttpStatusError)],
+    "answer",
+    [Answer(503), Answer(302, "", {"Location": "/elsewhere"}), Answer(200, "{}"), Answer(how="drop")],
 )
-def test_a_code_is_not_spent_while_the_keys_cannot_be_had(web, issuer, path, answer, expected):
+def test_a_code_is_not_spent_while_the_keys_cannot_be_had(web, issuer, attempt, path, answer, monkeypatch):
     issuer.answers[path] = answer
-    with pytest.raises(expected):
-        web.exchange_code(ATTEMPT, "code", "state")
+    with pytest.raises(CoreError) as refused:
+        web.exchange_code(attempt, "code", "state", issuer.url)
+    assert not getattr(refused.value, "request_sent", False)
     assert issuer.token_requests() == []
     assert issuer.sent_to("/elsewhere") == []
 
     del issuer.answers[path]
+    monkeypatch.setattr("centarisone.core.jwks._FAILURE_SHARED_SECS", 0)
     with pytest.raises(InvalidGrant):
-        web.exchange_code(ATTEMPT, "code", "state")
+        web.exchange_code(attempt, "code", "state", issuer.url)
 
 
 def test_discovery_of_another_issuer(web, issuer):

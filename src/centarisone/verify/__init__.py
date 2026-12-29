@@ -12,7 +12,7 @@ from .authz import (
     Unexpected,
     check_permission,
 )
-from .claims import AccessClaims, IdClaims
+from .claims import AccessClaims, IdClaims, Organization
 from .id_token import IdTokenInvalid, IdTokenReason, NonceMismatch, verify_id_token
 from .token import RejectReason, Verifier, VerifyError
 
@@ -25,6 +25,7 @@ __all__ = [
     "IdTokenInvalid",
     "IdTokenReason",
     "NonceMismatch",
+    "Organization",
     "Reason",
     "RejectReason",
     "Resource",

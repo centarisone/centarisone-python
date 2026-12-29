@@ -6,6 +6,8 @@ import threading
 from collections.abc import Callable
 from typing import Generic, TypeVar
 
+from .errors import fresh_copy
+
 T = TypeVar("T")
 
 
@@ -24,7 +26,8 @@ class SingleFlight(Generic[T]):
         self._call: _Call[T] | None = None
 
     def run(self, fn: Callable[[], T]) -> tuple[T, bool]:
-        """The result, and whether this caller ran `fn` itself. An error reaches all who waited."""
+        """The result, and whether this caller ran `fn` itself. Each who waited gets an
+        error of its own, since an exception carries the traceback and locals of who raised it."""
         while True:
             with self._lock:
                 running = self._call
@@ -34,7 +37,7 @@ class SingleFlight(Generic[T]):
                 return self._lead(mine, fn), True
             running.done.wait()
             if running.error is not None:
-                raise running.error
+                raise fresh_copy(running.error)
             if running.result is not None:
                 return running.result[0], False
 
@@ -44,7 +47,7 @@ class SingleFlight(Generic[T]):
             call.result = (value,)
             return value
         except Exception as e:
-            call.error = e
+            call.error = fresh_copy(e)
             raise
         finally:
             with self._lock:

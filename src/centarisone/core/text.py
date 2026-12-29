@@ -3,15 +3,35 @@
 from __future__ import annotations
 
 import json
+import math
 import secrets
 from typing import Any
 from urllib.parse import SplitResult, urlsplit
 
 
+def _no_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not JSON")
+
+
+def _finite(text: str) -> float:
+    value = float(text)
+    if math.isinf(value):
+        raise ValueError("the number is out of range")
+    return value
+
+
+def _whole(text: str) -> int:
+    value = int(text)
+    _finite(text)
+    return value
+
+
 def parse_json(body: str | bytes) -> Any:
-    """The parsed body, or `None`. It never raises, because a JSON error keeps the whole body."""
+    """The parsed body, or `None`. It never raises, because a JSON error keeps the whole body.
+    UTF-8 only, and no number that a 64-bit float cannot hold."""
     try:
-        return json.loads(body)
+        text = body.decode("utf-8") if isinstance(body, bytes) else body
+        return json.loads(text, parse_constant=_no_constant, parse_float=_finite, parse_int=_whole)
     except (ValueError, RecursionError):
         return None
 

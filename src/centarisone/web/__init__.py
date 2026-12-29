@@ -2,6 +2,7 @@
 
 from centarisone._sign_in import LoginAttempt
 from centarisone.core.errors import (
+    AttemptMismatch,
     CallbackIssuerMismatch,
     CentarisoneError,
     InvalidArgument,
@@ -21,6 +22,7 @@ from centarisone.verify import (
     IdTokenInvalid,
     IdTokenReason,
     NonceMismatch,
+    Organization,
     RejectReason,
     VerifyError,
 )
@@ -29,6 +31,7 @@ from .client import RefreshedTokens, ServiceToken, WebClient, WebTokens, is_web_
 
 __all__ = [
     "AccessClaims",
+    "AttemptMismatch",
     "CallbackIssuerMismatch",
     "CentarisoneError",
     "IdClaims",
@@ -42,6 +45,7 @@ __all__ = [
     "MissingEndpoint",
     "MissingIdToken",
     "NonceMismatch",
+    "Organization",
     "RefreshedTokens",
     "RejectReason",
     "ServiceToken",

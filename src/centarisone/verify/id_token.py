@@ -9,7 +9,7 @@ from centarisone.core.jwks import JwkSet
 from centarisone.core.jwt import verify_signature
 from centarisone.core.text import same_secret
 
-from .claims import IdClaims, is_number
+from .claims import IdClaims, is_later, is_started
 
 
 class IdTokenReason(StrEnum):
@@ -18,6 +18,7 @@ class IdTokenReason(StrEnum):
     WRONG_ISSUER = "wrong_issuer"
     WRONG_AUDIENCE = "wrong_audience"
     EXPIRED = "expired"
+    NOT_YET_VALID = "not_yet_valid"
     WRONG_NONCE = "wrong_nonce"
     NO_SUBJECT = "no_subject"
 
@@ -50,8 +51,10 @@ def verify_id_token(
         raise IdTokenInvalid(IdTokenReason.WRONG_ISSUER)
     if claims.get("aud") != client_id:
         raise IdTokenInvalid(IdTokenReason.WRONG_AUDIENCE)
-    if not is_number(claims.get("exp")) or not claims["exp"] > now:
+    if not is_later(claims.get("exp"), now):
         raise IdTokenInvalid(IdTokenReason.EXPIRED)
+    if not is_started(claims, now):
+        raise IdTokenInvalid(IdTokenReason.NOT_YET_VALID)
     if not same_secret(claims.get("nonce"), nonce):
         raise NonceMismatch
     if not isinstance(claims.get("sub"), str) or not claims["sub"]:

@@ -1,5 +1,6 @@
 import datetime
 import ipaddress
+import socket
 import ssl
 import time
 
@@ -125,3 +126,65 @@ def test_tls_with_an_untrusted_certificate_sends_nothing(tls_issuer):
     with pytest.raises(Unavailable, match="SSLCertVerificationError"):
         HttpTransport().post_form(f"{tls_issuer.url}/a", {"code": "x"})
     assert tls_issuer.requests == []
+
+
+def test_one_time_limit_for_all_addresses(monkeypatch):
+    def never_answers(self, address):
+        time.sleep(self.gettimeout())
+        raise TimeoutError
+
+    address = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 9))
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: [address] * 3)
+    monkeypatch.setattr(socket.socket, "connect", never_answers)
+    started = time.monotonic()
+    with pytest.raises(Unavailable) as refused:
+        HttpTransport(timeout_secs=0.6).post_form("http://127.0.0.1:9/a", {"code": "x"})
+    assert 0.5 < time.monotonic() - started < 1
+    assert not refused.value.request_sent
+
+
+def test_the_next_address_is_tried(issuer, monkeypatch):
+    port = issuer.server.server_port
+    dead = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 1))
+    alive = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: [dead, alive])
+    issuer.answers["/a"] = Answer(200, "here")
+    assert HttpTransport().get(f"{issuer.url}/a") == (200, "here")
+
+
+def test_an_address_that_never_answers_leaves_time_for_the_next(issuer, monkeypatch):
+    port = issuer.server.server_port
+    connect = socket.socket.connect
+
+    def silent(self, address):
+        if address[1] == 9:
+            time.sleep(self.gettimeout())
+            raise TimeoutError
+        connect(self, address)
+
+    addresses = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", p)) for p in (9, port)]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: addresses)
+    monkeypatch.setattr(socket.socket, "connect", silent)
+    issuer.answers["/a"] = Answer(200, "here")
+    assert HttpTransport(timeout_secs=1).get(f"{issuer.url}/a") == (200, "here")
+
+
+def test_a_tls_handshake_that_never_ends_is_given_up():
+    with socket.socket() as silent:
+        silent.bind(("127.0.0.1", 0))
+        silent.listen(5)
+        started = time.monotonic()
+        with pytest.raises(Unavailable, match="TimeoutError") as refused:
+            HttpTransport(timeout_secs=0.4).get(f"https://127.0.0.1:{silent.getsockname()[1]}/a")
+        assert time.monotonic() - started < 3
+        assert not refused.value.request_sent
+
+
+def test_whether_the_request_went_out(issuer):
+    issuer.answers["/a"] = Answer(how="drop")
+    with pytest.raises(Unavailable) as refused:
+        HttpTransport().post_form(f"{issuer.url}/a", {"code": "x"})
+    assert refused.value.request_sent
+    with pytest.raises(Unavailable) as refused:
+        HttpTransport().post_form("http://127.0.0.1:1/a", {"code": "x"})
+    assert not refused.value.request_sent

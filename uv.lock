@@ -22,7 +22,7 @@ dev = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "pyjwt", extras = ["crypto"], specifier = ">=2.9" }]
+requires-dist = [{ name = "pyjwt", extras = ["crypto"], specifier = ">=2.12" }]
 
 [package.metadata.requires-dev]
 dev = [

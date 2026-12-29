@@ -1,5 +1,7 @@
 """contract/auth/verify/id-token.md"""
 
+import dataclasses
+
 import pytest
 from vectors import load, vector_params
 
@@ -21,8 +23,8 @@ def test_matches_spec_fixture(case):
 
     if case["outcome"] == "ok":
         claims = check()
-        for name, expected in case["claims"].items():
-            assert getattr(claims, name) == expected, name
+        given = {k: v for k, v in dataclasses.asdict(claims).items() if v not in (None, [])}
+        assert given == case["claims"]
         assert fx["nonce"] not in repr(claims)
     else:
         assert case["outcome"] == "rejected"

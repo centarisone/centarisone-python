@@ -1,11 +1,14 @@
 """The desktop client against a fake issuer on loopback."""
 
 import json
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fake_issuer import DESKTOP_CLIENT_ID, PERSON, PROJECT, Answer
 
+from centarisone.core import InvalidArgument
 from centarisone.pkce import (
+    AttemptMismatch,
     CallbackIssuerMismatch,
     IdTokenInvalid,
     InvalidGrant,
@@ -21,6 +24,10 @@ from centarisone.pkce import (
 
 REDIRECT = "http://127.0.0.1:54321/callback"
 SCOPES = ["openid", "offline_access"]
+
+
+def made_for(issuer, client_id=DESKTOP_CLIENT_ID):
+    return LoginAttempt("state", "nonce", "v" * 43, REDIRECT, "https://x", issuer.url, client_id)
 
 
 @pytest.fixture
@@ -44,7 +51,7 @@ def test_a_whole_sign_in_without_a_secret(desktop, issuer):
     }
     assert "Authorization" not in sent.headers
     with pytest.raises(InvalidGrant):
-        desktop.exchange_code(attempt, callback["code"], callback["state"])
+        desktop.exchange_code(attempt, callback["code"], callback["state"], callback["iss"])
 
 
 @pytest.mark.parametrize(
@@ -63,25 +70,28 @@ def test_a_wrong_id_token(desktop, issuer, changes, typ, reason):
     attempt = desktop.begin_login(REDIRECT, SCOPES)
     callback = issuer.authorize(attempt.authorize_url)
     with pytest.raises(IdTokenInvalid) as refused:
-        desktop.exchange_code(attempt, callback["code"], callback["state"])
+        desktop.exchange_code(attempt, callback["code"], callback["state"], callback["iss"])
     assert refused.value.reason == reason
 
 
 @pytest.mark.parametrize(
     ("state", "iss", "expected"),
     [
-        ("other", None, StateMismatch),
-        ("\u00e9", None, StateMismatch),
-        (None, None, StateMismatch),
+        ("other", "", StateMismatch),
+        ("\u00e9", "", StateMismatch),
+        (None, "", StateMismatch),
+        ("state", None, CallbackIssuerMismatch),
+        ("state", "", CallbackIssuerMismatch),
         ("state", "https://evil.example.com", CallbackIssuerMismatch),
     ],
 )
 def test_a_wrong_callback_sends_nothing(desktop, issuer, state, iss, expected):
-    before = len(issuer.requests)
-    attempt = LoginAttempt("state", "nonce", "v" * 43, REDIRECT, "https://x")
+    attempt = made_for(issuer)
     with pytest.raises(expected):
         desktop.exchange_code(attempt, "code", state, iss)
-    assert len(issuer.requests) == before
+    with pytest.raises(expected):
+        desktop.check_callback(attempt, state, iss)
+    assert issuer.requests == []
 
 
 @pytest.mark.parametrize(
@@ -96,9 +106,9 @@ def test_a_wrong_callback_sends_nothing(desktop, issuer, state, iss, expected):
 )
 def test_a_code_is_sent_exactly_once(desktop, issuer, answer, expected):
     issuer.answers["/oauth/v2/token"] = answer
-    attempt = LoginAttempt("state", "nonce", "v" * 43, REDIRECT, "https://x")
+    attempt = made_for(issuer)
     with pytest.raises(expected):
-        desktop.exchange_code(attempt, "code", "state")
+        desktop.exchange_code(attempt, "code", "state", issuer.url)
     assert len(issuer.token_requests()) == 1
     assert issuer.sent_to("/elsewhere") == []
 
@@ -117,3 +127,27 @@ def test_a_code_is_sent_exactly_once(desktop, issuer, answer, expected):
 def test_other_addresses_that_look_like_loopback(desktop, uri):
     with pytest.raises(NonLoopbackRedirect):
         desktop.begin_login(uri, SCOPES)
+
+
+def test_no_request_before_the_first_use(desktop, issuer):
+    assert issuer.requests == []
+
+
+def test_what_is_refused_before_any_request(desktop, issuer):
+    with pytest.raises(AttemptMismatch):
+        desktop.exchange_code(made_for(issuer, "other"), "code", "state", issuer.url)
+    with pytest.raises(InvalidArgument):
+        desktop.exchange_code(made_for(issuer), "", "state", issuer.url)
+    with pytest.raises(InvalidArgument):
+        desktop.begin_login(REDIRECT, ["email"])
+    with pytest.raises(InvalidArgument):
+        PkceClient(issuer.url, "")
+    with pytest.raises(InvalidArgument):
+        PkceClient("http://auth.example.com", DESKTOP_CLIENT_ID)
+    desktop.check_callback(made_for(issuer), "state", issuer.url)
+    assert issuer.requests == []
+
+
+def test_the_default_scopes(desktop):
+    url = desktop.begin_login(REDIRECT).authorize_url
+    assert parse_qs(urlsplit(url).query)["scope"] == ["openid email profile offline_access"]

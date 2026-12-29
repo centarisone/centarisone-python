@@ -36,7 +36,8 @@ except PackageNotFoundError:
 
 class HttpTransport:
     """Follows no redirect, retries nothing, gives up after `timeout_secs` and reads at most 1 MiB.
-    It does not use the proxy settings of the environment. Safe to share between threads."""
+    The time limit covers connecting, TLS and the answer; a slow DNS lookup can go past it. It does
+    not use the proxy settings of the environment. Safe to share between threads."""
 
     def __init__(self, timeout_secs: float = DEFAULT_TIMEOUT_SECS) -> None:
         if not timeout_secs > 0:
@@ -61,30 +62,32 @@ class HttpTransport:
         parts = parse_url(url)
         if parts is None:
             raise InvalidArgument("not an http(s) address")
+        sent = threading.Event()
         try:
-            return self._request(method, parts, headers, body)
+            return self._request(method, parts, headers, body, sent)
         except (OSError, HTTPException, ValueError) as e:
             failure = type(e).__name__
         # Raised out here so that it does not carry the original, whose text can quote a header.
-        raise Unavailable(failure)
+        raise Unavailable(failure, request_sent=sent.is_set())
 
     def _request(
-        self, method: str, parts: SplitResult, headers: dict[str, str], body: bytes | None
+        self,
+        method: str,
+        parts: SplitResult,
+        headers: dict[str, str],
+        body: bytes | None,
+        sent: threading.Event,
     ) -> tuple[int, str]:
         deadline = time.monotonic() + self._timeout_secs
-        host = parts.hostname or ""
-        connection = (
-            HTTPSConnection(host, parts.port or 443, timeout=self._timeout_secs, context=self._tls)
-            if parts.scheme == "https"
-            else HTTPConnection(host, parts.port or 80, timeout=self._timeout_secs)
-        )
+        host, tls = parts.hostname or "", parts.scheme == "https"
+        port = parts.port or (443 if tls else 80)
         timed_out = threading.Event()
-
+        sock = _connect(host, port, deadline)
+        connection = HTTPSConnection(host, port, context=self._tls) if tls else HTTPConnection(host, port)
         timer: threading.Timer | None = None
         try:
-            connection.connect()
-            # Kept here because http.client forgets it as soon as the answer's headers are read.
-            sock = connection.sock
+            if tls:
+                sock = self._tls.wrap_socket(sock, server_hostname=host, do_handshake_on_connect=False)
 
             def give_up() -> None:
                 timed_out.set()
@@ -96,8 +99,14 @@ class HttpTransport:
             timer = threading.Timer(max(deadline - time.monotonic(), 0), give_up)
             timer.daemon = True
             timer.start()
+            if isinstance(sock, ssl.SSLSocket):
+                sock.do_handshake()
+            connection.sock = sock
             target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
             common = {"Accept": "application/json", "User-Agent": _USER_AGENT, "Connection": "close"}
+            if timed_out.is_set():
+                raise TimeoutError
+            sent.set()
             connection.request(method, target, body=body, headers=common | headers)
             with connection.getresponse() as response:
                 data = response.read(MAX_ANSWER_BYTES + 1)
@@ -117,3 +126,26 @@ class HttpTransport:
             if timer is not None:
                 timer.cancel()
             connection.close()
+            sock.close()
+
+
+def _connect(host: str, port: int, deadline: float) -> socket.socket:
+    """Tries each address of `host`, all within the one deadline. The DNS lookup itself cannot be
+    stopped, but its time counts."""
+    addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    failure: OSError = OSError("no address")
+    for i, (family, kind, protocol, _, address) in enumerate(addresses):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError
+        sock = socket.socket(family, kind, protocol)
+        try:
+            sock.settimeout(left / (len(addresses) - i))
+            sock.connect(address)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            sock.settimeout(max(deadline - time.monotonic(), 0.001))
+            return sock
+        except OSError as e:
+            sock.close()
+            failure = e
+    raise failure

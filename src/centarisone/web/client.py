@@ -10,14 +10,16 @@ from dataclasses import dataclass
 from urllib.parse import quote_plus
 
 from centarisone._sign_in import (
-    LOCAL_HOSTS,
     LoginAttempt,
     TokenAnswer,
+    after_sending,
     check_callback,
+    check_code,
     check_id_token,
+    is_usable,
     post_for_tokens,
     post_once,
-    sign_in_provider,
+    scope_text,
     with_query,
 )
 from centarisone.core.errors import (
@@ -27,12 +29,11 @@ from centarisone.core.errors import (
     MissingIdToken,
 )
 from centarisone.core.http import HttpGet, HttpPostFormAuthorized, HttpTransport
-from centarisone.core.text import parse_url
+from centarisone.core.provider import LOCAL_HOSTS, Provider
+from centarisone.core.text import parse_url, same_secret
 from centarisone.pkce.challenge import code_challenge_s256, generate_code_verifier, generate_opaque_token
 from centarisone.verify.claims import AccessClaims, IdClaims
 from centarisone.verify.token import RejectReason, VerifyError, verify_with_jwks
-
-DEFAULT_SCOPES = ("openid", "email", "profile", "offline_access")
 
 _SIXTEEN_DIGITS = re.compile(r"[0-9]{16}")
 
@@ -87,11 +88,6 @@ def _is_sixteen_digits(value: object) -> bool:
     return isinstance(value, str) and _SIXTEEN_DIGITS.fullmatch(value) is not None
 
 
-def _is_usable(value: object) -> bool:
-    # A lone surrogate cannot be encoded, and the UnicodeError would hold the secret.
-    return isinstance(value, str) and bool(value.strip()) and not re.search("[\ud800-\udfff]", value)
-
-
 def _basic(client_id: str, client_secret: str) -> str:
     pair = f"{quote_plus(client_id)}:{quote_plus(client_secret)}"
     return "Basic " + base64.b64encode(pair.encode("ascii")).decode("ascii")
@@ -112,9 +108,9 @@ class WebClient:
         http_get: HttpGet | None = None,
         http_post_form: HttpPostFormAuthorized | None = None,
     ) -> None:
-        if not _is_usable(client_id):
+        if not is_usable(client_id):
             raise InvalidArgument("client_id is empty or not text")
-        if not _is_usable(client_secret):
+        if not is_usable(client_secret):
             raise InvalidArgument("client_secret is empty or not text")
         if not is_web_redirect_uri(redirect_uri):
             raise InvalidArgument("redirect_uri must use https, except on this machine")
@@ -125,7 +121,7 @@ class WebClient:
         self._authorization = _basic(client_id, client_secret)
         self._redirect_uri = redirect_uri
         self._project_number = project_number
-        self._provider = sign_in_provider(issuer_url, http_get or transport.get)
+        self._provider = Provider(issuer_url, http_get or transport.get)
         self._http_post_form = http_post_form or transport.post_form
 
     def __repr__(self) -> str:
@@ -141,12 +137,10 @@ class WebClient:
         prompt: str | None = None,
     ) -> LoginAttempt:
         """Send the browser to the attempt's `authorize_url`, and keep the attempt for the
-        callback."""
+        callback, tied to that browser."""
         if organization_number is not None and not _is_sixteen_digits(organization_number):
             raise InvalidArgument("organization_number is not 16 digits")
-        scope = " ".join(DEFAULT_SCOPES if scopes is None else scopes)
-        if "openid" not in scope.split(" "):
-            raise InvalidArgument("scopes must hold openid")
+        scope = scope_text(scopes)
 
         state = generate_opaque_token()
         nonce = generate_opaque_token()
@@ -174,14 +168,23 @@ class WebClient:
             code_verifier=code_verifier,
             redirect_uri=self._redirect_uri,
             authorize_url=with_query(self._provider.discovery().authorization_endpoint, params),
+            issuer=self._provider.issuer_url,
+            client_id=self._client_id,
         )
 
+    def check_callback(self, attempt: LoginAttempt, state: str | None, iss: str | None) -> None:
+        """For a callback with `error` in place of `code`. Until this passes, ignore the callback
+        and keep the attempt."""
+        check_callback(attempt, state, iss, self._provider.issuer_url, self._client_id)
+
     def exchange_code(
-        self, attempt: LoginAttempt, code: str, state: str, iss: str | None = None
+        self, attempt: LoginAttempt, code: str, state: str | None, iss: str | None
     ) -> WebTokens:
-        """Give `code`, `state` and `iss` as the callback has them. A wrong `state` or `iss` is
-        refused before any request. The code is sent once, whatever happens."""
-        check_callback(attempt, state, iss, self._provider.issuer_url)
+        """Give `code`, `state` and `iss` as the callback has them. A wrong `state`, and an `iss`
+        that is missing or wrong, are refused before any request. The code is sent once, whatever
+        happens."""
+        self.check_callback(attempt, state, iss)
+        check_code(code)
 
         answer = self._ask_for_tokens(
             {
@@ -193,7 +196,8 @@ class WebClient:
         )
         if answer.id_token is None:
             raise MissingIdToken
-        id_claims = check_id_token(self._provider, answer.id_token, self._client_id, attempt.nonce)
+        with after_sending():
+            id_claims = check_id_token(self._provider, answer.id_token, self._client_id, attempt.nonce)
         return WebTokens(
             access_token=answer.access_token,
             id_token=answer.id_token,
@@ -206,11 +210,13 @@ class WebClient:
     def refresh(self, refresh_token: str) -> RefreshedTokens:
         """Sends the refresh token once, whatever happens. Let one refresh run at a time for each
         sign-in: using a refresh token twice ends the whole sign-in."""
-        if not refresh_token:
+        if not is_usable(refresh_token):
             raise InvalidArgument("refresh_token is empty")
         answer = self._ask_for_tokens({"grant_type": "refresh_token", "refresh_token": refresh_token})
         if answer.refresh_token is None:
-            raise MalformedTokenResponse("no new refresh token")
+            raise MalformedTokenResponse("no refresh token")
+        if same_secret(answer.refresh_token, refresh_token):
+            raise MalformedTokenResponse("the refresh token is the old one")
         return RefreshedTokens(
             access_token=answer.access_token,
             refresh_token=answer.refresh_token,
@@ -229,7 +235,7 @@ class WebClient:
 
     def revoke(self, refresh_token: str) -> None:
         """Ends the refresh token. Sent once."""
-        if not refresh_token:
+        if not is_usable(refresh_token):
             raise InvalidArgument("refresh_token is empty")
         endpoint = self._provider.discovery().revocation_endpoint
         if endpoint is None:
@@ -258,10 +264,9 @@ class WebClient:
         return post_for_tokens(lambda: self._http_post_form(endpoint, form, self._authorization))
 
     def _check_access_token(self, token: str, subject: str | None = None) -> AccessClaims:
-        issuer = self._provider.discovery().issuer
-        claims = verify_with_jwks(
-            token, self._provider.keys_for(token), issuer, self._project_number, time.time()
-        )
+        with after_sending():
+            jwks = self._provider.keys_for(token)
+        claims = verify_with_jwks(token, jwks, self._provider.issuer, self._project_number, time.time())
         if claims.client_id != self._client_id:
             raise VerifyError(RejectReason.WRONG_CLIENT)
         if subject is not None and claims.sub != subject:

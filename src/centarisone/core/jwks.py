@@ -3,17 +3,29 @@
 
 from __future__ import annotations
 
+import base64
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
 
-from .errors import JwksError, UnknownKidError
+from cryptography.hazmat.primitives.asymmetric import rsa
+
+from .errors import JwksError, UnknownKidError, fresh_copy
 from .single_flight import SingleFlight
 
-# Anyone can send a token with a made-up kid, so the list of missing ones must not grow for ever.
+# Anyone can send a token with a made-up kid, so what one can cause or fill has a limit.
 _MAX_CONFIRMED_MISSING = 1000
+_MAX_KID_BYTES = 256
+_UNKNOWN_KID_PAUSE_SECS = 10
+_FAILURE_SHARED_SECS = 1
+
+
+def _b64url_to_int(value: str) -> int:
+    padded = value + "=" * (-len(value) % 4)
+    return int.from_bytes(base64.urlsafe_b64decode(padded), "big")
 
 
 @dataclass(frozen=True)
@@ -27,6 +39,10 @@ class Jwk:
     e: str  # base64url (no padding) public exponent
     alg: str | None = None
 
+    def public_key(self) -> rsa.RSAPublicKey:
+        """Raises `ValueError` when the numbers are no RSA key."""
+        return rsa.RSAPublicNumbers(_b64url_to_int(self.e), _b64url_to_int(self.n)).public_key()
+
 
 @dataclass(frozen=True)
 class JwkSet:
@@ -34,30 +50,36 @@ class JwkSet:
 
     @classmethod
     def from_dict(cls, document: dict[str, Any]) -> JwkSet:
-        """Keys of a type other than RSA are left out."""
+        """Only the usable keys: RSA, for RS256 signatures, with a `kid`."""
         raw_keys = document.get("keys") if isinstance(document, dict) else None
         if not isinstance(raw_keys, list):
             raise JwksError("failed to parse JWKS: no list of keys")
-        keys = []
-        for raw in raw_keys:
-            if not isinstance(raw, dict) or not isinstance(raw.get("kty"), str):
-                raise JwksError("failed to parse JWKS: a key has no kty")
-            if raw["kty"] != "RSA":
-                continue
-            if not all(isinstance(raw.get(f), str) for f in ("kid", "n", "e")):
-                raise JwksError("failed to parse JWKS: an RSA key has no kid, n or e")
-            keys.append(Jwk(kid=raw["kid"], kty=raw["kty"], n=raw["n"], e=raw["e"], alg=raw.get("alg")))
-        return cls(keys=keys)
+        return cls(keys=[key for key in map(_usable_key, raw_keys) if key is not None])
 
     def find(self, kid: str) -> Jwk | None:
         return next((k for k in self.keys if k.kid == kid), None)
+
+
+def _usable_key(raw: object) -> Jwk | None:
+    if not isinstance(raw, dict) or raw.get("kty") != "RSA":
+        return None
+    if raw.get("alg", "RS256") != "RS256" or raw.get("use", "sig") != "sig":
+        return None
+    if not all(isinstance(raw.get(f), str) and raw[f] for f in ("kid", "n", "e")):
+        return None
+    key = Jwk(kid=raw["kid"], kty=raw["kty"], n=raw["n"], e=raw["e"], alg=raw.get("alg"))
+    try:
+        key.public_key()
+    except ValueError:
+        return None
+    return key
 
 
 class CachedJwks:
     """A JWKS cache in front of a fetcher. `fetch` returns the current set from `jwks_uri`
     (typically an HTTP GET + `JwkSet.from_dict`); the cache decides *when* to call it. Safe to
     share between threads: one fetch runs at a time, and a lookup the cache can answer never
-    waits for it."""
+    waits for it. Contract: `jwks-cache.md`."""
 
     def __init__(
         self,
@@ -69,68 +91,110 @@ class CachedJwks:
         self._fetch = fetch
         self._clock = clock
         self._lock = threading.Lock()
-        self._flight = SingleFlight[JwkSet]()
+        self._flight = SingleFlight[tuple[JwkSet, bool]]()
         self._fetched_at: float | None = None
-        self._set: JwkSet | None = None
-        # kids already confirmed absent from `_set` by a lookup against *this* fetched
-        # generation, oldest first, so a repeated lookup of the same persistently-unknown kid
-        # within the TTL window is a cache hit (a confirmed miss), not another fetch.
+        self._set = JwkSet()
+        # kids already confirmed absent from `_set`, oldest first, so a repeated lookup of the same
+        # one within the TTL window is a cache hit (a confirmed miss), not another fetch.
         self._confirmed_missing: dict[str, None] = {}
+        self._unknown_kid_fetch_at: float | None = None
+        self._failure: tuple[float, Exception] | None = None
+        self._fetching = False
         self.fetch_count = 0
 
     def find(self, kid: str) -> Jwk:
-        """Looks up `kid`. Refreshes from `fetch` once when the cache is stale, empty, or this
-        exact `kid` has never been checked against the currently cached set. A `kid` already
-        confirmed absent from a still-fresh set is a cache hit, not another fetch
-        (`jwks-cache.md`: "the cache does not retry in a loop")."""
+        """Looks up `kid`. Fetches when the cache is stale or empty, or when `kid` is not in the
+        cached set and no unknown `kid` caused a fetch in the last 10 seconds. While a fetch runs,
+        waits for its answer instead. Raises `UnknownKidError`, or what `fetch` raised."""
+        if len(kid.encode("utf-8", "surrogatepass")) > _MAX_KID_BYTES:
+            raise UnknownKidError(None)
         while True:
             with self._lock:
-                fresh = self._fresh_set()
-                jwk = fresh.find(kid) if fresh is not None else None
-                missing = fresh is not None and kid in self._confirmed_missing
-            if jwk is None and not missing:
-                found, led = self._flight.run(lambda: self._refresh(kid))
-                if not led:
-                    # That fetch was for somebody else and may have begun before this lookup.
+                answer, seen = self._answer(kid), self.fetch_count
+            if answer is None:
+                (found, fetched), led = self._flight.run(partial(self._refresh, kid, seen))
+                if not led and not fetched:
                     continue
-                jwk = found.find(kid)
-            if jwk is None:
-                raise UnknownKidError(kid)
-            return jwk
+                answer = found.find(kid) or UnknownKidError(kid)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
 
     def warm(self) -> None:
         """Fetches the set when there is no fresh one."""
         with self._lock:
-            fresh = self._fresh_set() is not None
-        if not fresh:
-            self._flight.run(lambda: self._refresh(None))
+            if self._is_fresh():
+                return
+            failure, seen = self._recent_failure(), self.fetch_count
+        if failure is not None:
+            raise failure
+        self._flight.run(partial(self._refresh, None, seen))
 
-    def _fresh_set(self) -> JwkSet | None:
-        """The cached set while its TTL lasts. The caller holds the lock."""
-        if self._fetched_at is None or self._clock() >= self._fetched_at + self._ttl_secs:
+    def _is_fresh(self) -> bool:
+        return self._fetched_at is not None and self._clock() < self._fetched_at + self._ttl_secs
+
+    def _recent_failure(self) -> Exception | None:
+        if self._failure is None or self._clock() >= self._failure[0] + _FAILURE_SHARED_SECS:
             return None
-        return self._set
+        return fresh_copy(self._failure[1])
 
-    def _refresh(self, kid: str | None) -> JwkSet:
+    def _answer(self, kid: str) -> Jwk | Exception | None:
+        """What the cache can say without a fetch, or `None`. The caller holds the lock."""
+        fresh = self._is_fresh()
+        if fresh:
+            jwk = self._set.find(kid)
+            if jwk is not None:
+                return jwk
+            if kid in self._confirmed_missing:
+                return UnknownKidError(kid)
+        failure = self._recent_failure()
+        if failure is not None:
+            return failure
+        if self._fetching:
+            return None
+        asked = self._unknown_kid_fetch_at
+        if fresh and asked is not None and self._clock() < asked + _UNKNOWN_KID_PAUSE_SECS:
+            return UnknownKidError(kid)
+        return None
+
+    def _refresh(self, kid: str | None, seen: int) -> tuple[JwkSet, bool]:
+        """The set, and whether it was fetched now. `seen` is `fetch_count` when the caller looked."""
         with self._lock:
-            fresh = self._fresh_set()
-            # A fetch that ended between the caller's look and this one may have answered already.
-            if fresh is not None and (kid is None or fresh.find(kid) or kid in self._confirmed_missing):
-                return fresh
+            # A fetch that ended between the caller's look and this one has the answer.
+            if self.fetch_count != seen:
+                return self._set, False
+            answer = self._recent_failure() if kid is None else self._answer(kid)
+            if isinstance(answer, Jwk | UnknownKidError):
+                return self._set, False
+            if answer is not None:
+                raise answer
             now = self._clock()
+            if self._is_fresh():
+                self._unknown_kid_fetch_at = now
+            self._fetching = True
 
-        new_set = self._fetch()
+        try:
+            new_set = self._fetch()
+            if not new_set.keys:
+                raise JwksError("the JWKS has no usable key")
+        except BaseException as e:
+            with self._lock:
+                self._fetching = False
+                if isinstance(e, Exception):
+                    self._failure = (self._clock(), fresh_copy(e))
+            raise
 
         with self._lock:
+            # In one step with the new set, or a lookup in between would miss a key that just came.
+            self._fetching = False
             self.fetch_count += 1
             self._set = new_set
             self._fetched_at = now
-            # Kept across fetches, so cycling between several distinct unknown kids doesn't force
-            # a fresh refetch for one just because another one was looked up in between.
+            self._failure = None
             missing = {k: None for k in self._confirmed_missing if new_set.find(k) is None}
             if kid is not None and new_set.find(kid) is None:
                 missing[kid] = None
             for oldest in list(missing)[:-_MAX_CONFIRMED_MISSING]:
                 del missing[oldest]
             self._confirmed_missing = missing
-        return new_set
+        return new_set, True

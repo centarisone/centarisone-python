@@ -5,14 +5,14 @@ from __future__ import annotations
 import time
 from enum import StrEnum
 
-from centarisone.core.errors import CentarisoneError
+from centarisone.core.errors import CentarisoneError, InvalidArgument
 from centarisone.core.http import HttpGet, HttpTransport
 from centarisone.core.jwks import JwkSet
 from centarisone.core.jwt import verify_signature as core_verify_signature
 from centarisone.core.provider import JWKS_CACHE_TTL_SECS as JWKS_CACHE_TTL_SECS
 from centarisone.core.provider import Provider
 
-from .claims import AccessClaims, is_number
+from .claims import AccessClaims, is_later, is_started
 
 # RFC 9068: a centarisone access token's JWT header `typ`.
 ACCESS_TOKEN_TYP = "at+jwt"
@@ -23,6 +23,7 @@ class RejectReason(StrEnum):
     WRONG_TYP = "wrong_typ"
     WRONG_ISSUER = "wrong_issuer"
     EXPIRED = "expired"
+    NOT_YET_VALID = "not_yet_valid"
     # `aud` is the token's project number. A correctly-signed token issued for a different
     # project must not verify here: cross-project audience confusion.
     WRONG_AUDIENCE = "wrong_audience"
@@ -65,8 +66,10 @@ def verify_with_jwks(
         raise VerifyError(RejectReason.WRONG_ISSUER)
     if claims.get("aud") != expected_audience:
         raise VerifyError(RejectReason.WRONG_AUDIENCE)
-    if not is_number(claims.get("exp")) or not claims["exp"] > now:
+    if not is_later(claims.get("exp"), now):
         raise VerifyError(RejectReason.EXPIRED)
+    if not is_started(claims, now):
+        raise VerifyError(RejectReason.NOT_YET_VALID)
 
     try:
         return AccessClaims.from_dict(claims)
@@ -75,17 +78,18 @@ def verify_with_jwks(
 
 
 class Verifier:
-    """Verifies centarisone access tokens against a live issuer: discovery runs once at
-    construction, and the JWKS is cached (bounded TTL, refreshed once on an unknown `kid`).
-    Safe to share between threads."""
+    """Verifies centarisone access tokens against a live issuer: discovery is read on
+    first use, and the JWKS is cached (bounded TTL, refreshed on an unknown `kid`). Safe to share
+    between threads."""
 
     def __init__(self, issuer_url: str, audience: str, http_get: HttpGet | None = None) -> None:
+        if not isinstance(audience, str) or not audience.strip():
+            raise InvalidArgument("the audience is empty")
         self._provider = Provider(issuer_url, http_get or HttpTransport().get)
-        self._issuer = self._provider.discovery().issuer
         self._audience = audience
 
     def verify_access_token(self, token: str) -> AccessClaims:
-        """Raises `VerifyError` when the token is refused, `CoreError` when the keys cannot be
-        fetched. What `http_get` itself raises goes through as it is."""
+        """Raises `VerifyError` when the token is refused, and `CoreError` when it could not be
+        checked: an API answers 401 to the first and 503 to the second."""
         jwks = self._provider.keys_for(token)
-        return verify_with_jwks(token, jwks, self._issuer, self._audience, time.time())
+        return verify_with_jwks(token, jwks, self._provider.issuer, self._audience, time.time())

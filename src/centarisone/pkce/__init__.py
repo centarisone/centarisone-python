@@ -3,6 +3,7 @@ secret."""
 
 from centarisone._sign_in import LoginAttempt
 from centarisone.core.errors import (
+    AttemptMismatch,
     CallbackIssuerMismatch,
     InvalidClient,
     InvalidGrant,
@@ -25,6 +26,7 @@ from .flow import (
 from .redirect import allows_redirect, is_literal_localhost, is_loopback_http_uri
 
 __all__ = [
+    "AttemptMismatch",
     "CallbackIssuerMismatch",
     "IdTokenInvalid",
     "IdTokenReason",

@@ -18,13 +18,6 @@ from centarisone.web import CentarisoneError, LoginAttempt, WebClient
 MARK = "SENTINEL"
 SECRET = f"{MARK}-secret:+"
 BASIC = base64.b64encode(f"{quote_plus(CLIENT_ID)}:{quote_plus(SECRET)}".encode()).decode()
-ATTEMPT = LoginAttempt(
-    f"{MARK}-state",
-    f"{MARK}-nonce",
-    f"{MARK}-verifier".ljust(43, "v"),
-    "http://127.0.0.1/cb",
-    f"https://x?{MARK}",
-)
 
 
 def echo(**changes):
@@ -37,6 +30,8 @@ def echo(**changes):
         "refresh_token": f"{MARK}-rt",
         "token_type": "Bearer",
         "expires_in": 900,
+        "type": "success",
+        "code": "success",
         "data": {"allowed": MARK, "reason": MARK, "by": MARK},
     }
     return json.dumps(body | changes)
@@ -94,6 +89,18 @@ def test_no_secret_comes_out(issuer, monkeypatch, caplog, capfd, name):
         for path in ("/oauth/v2/token", "/oauth/v2/revoke", "/api/v1/authz/check"):
             issuer.answers[path] = answer
 
+    def attempt_for(client_id):
+        return LoginAttempt(
+            f"{MARK}-state",
+            f"{MARK}-nonce",
+            f"{MARK}-verifier".ljust(43, "v"),
+            "http://127.0.0.1/cb",
+            f"https://x?{MARK}",
+            issuer.url,
+            client_id,
+        )
+
+    attempt, state, iss = attempt_for(CLIENT_ID), f"{MARK}-state", issuer.url
     web = WebClient(
         issuer_url=issuer.url,
         client_id=CLIENT_ID,
@@ -106,20 +113,23 @@ def test_no_secret_comes_out(issuer, monkeypatch, caplog, capfd, name):
     post_json = own.get("http_post_form", HttpTransport().post_json_bearer)
     calls = [
         lambda: web.begin_login(login_hint="x"),
-        lambda: web.exchange_code(ATTEMPT, f"{MARK}-code", ATTEMPT.state),
-        lambda: web.exchange_code(ATTEMPT, f"{MARK}-code", f"{MARK}-other"),
-        lambda: web.exchange_code(ATTEMPT, f"{MARK}-code\udc80", ATTEMPT.state),
-        lambda: web.exchange_code(ATTEMPT, f"{MARK}-code", ATTEMPT.state, f"https://{MARK}"),
+        lambda: web.exchange_code(attempt, f"{MARK}-code", state, iss),
+        lambda: web.exchange_code(attempt, f"{MARK}-code", f"{MARK}-other", iss),
+        lambda: web.exchange_code(attempt, f"{MARK}-code\udc80", state, iss),
+        lambda: web.exchange_code(attempt, f"{MARK}-code", state, f"https://{MARK}"),
+        lambda: web.exchange_code(attempt_for("other"), f"{MARK}-code", state, iss),
+        lambda: web.check_callback(attempt, f"{MARK}-other", iss),
         lambda: web.refresh(f"{MARK}-rt"),
+        lambda: web.refresh(f"{MARK}-rt\udc80"),
         lambda: web.revoke(f"{MARK}-rt"),
         web.client_credentials,
-        lambda: desktop.exchange_code(ATTEMPT, f"{MARK}-code", ATTEMPT.state),
-        lambda: desktop.exchange_code(ATTEMPT, f"{MARK}-code", f"{MARK}-other"),
+        lambda: desktop.exchange_code(attempt_for(DESKTOP_CLIENT_ID), f"{MARK}-code", state, iss),
+        lambda: desktop.exchange_code(attempt_for(DESKTOP_CLIENT_ID), f"{MARK}-code", f"{MARK}-other", iss),
         lambda: LoginAttempt.from_dict({"state": MARK}),
         lambda: check_permission(post_json, issuer.url, f"{MARK}.a.b", "p", Resource("t", "1", {}), {}),
         lambda: check_permission(post_json, issuer.url, f"{MARK} a", "p", Resource("t", "1", {}), {}),
     ]
-    shown, errors = [repr(web), repr(desktop), repr(ATTEMPT), str(ATTEMPT), f"{ATTEMPT!r}"], 0
+    shown, errors = [repr(web), repr(desktop), repr(attempt), str(attempt), f"{attempt!r}"], 0
     for call in calls:
         try:
             shown.append(repr(call()))

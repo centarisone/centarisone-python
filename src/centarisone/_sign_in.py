@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
+import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from urllib.parse import urlencode
 
 from centarisone.core.errors import (
     AnswerTooLarge,
+    AttemptMismatch,
     CallbackIssuerMismatch,
     InvalidArgument,
     InvalidClient,
@@ -18,14 +21,14 @@ from centarisone.core.errors import (
     Unavailable,
     UnexpectedAnswer,
 )
-from centarisone.core.http import MAX_ANSWER_BYTES, HttpGet
+from centarisone.core.http import MAX_ANSWER_BYTES
 from centarisone.core.provider import Provider, same_issuer
 from centarisone.core.safe_call import safe_call
-from centarisone.core.text import parse_json, parse_url, same_secret
+from centarisone.core.text import parse_json, same_secret
 from centarisone.verify.claims import IdClaims
 from centarisone.verify.id_token import verify_id_token
 
-LOCAL_HOSTS = ("127.0.0.1", "::1", "localhost")
+DEFAULT_SCOPES = ("openid", "email", "profile", "offline_access")
 
 # RFC 6749, 7009 and 8707. An error shows no other text, since the server could echo what it got.
 _OAUTH_ERRORS = frozenset(
@@ -49,7 +52,8 @@ _OAUTH_ERRORS = frozenset(
 class LoginAttempt:
     """One in-flight login. Hold this between `begin_login` and the matching `exchange_code`: it
     carries the `code_verifier` and `nonce` the exchange needs, and the `state`/`redirect_uri`
-    that go through the browser redirect unchanged. All but `redirect_uri` are secrets."""
+    that go through the browser redirect unchanged. `state`, `nonce`, `code_verifier` and
+    `authorize_url` are secrets."""
 
     state: str
     nonce: str
@@ -57,6 +61,9 @@ class LoginAttempt:
     redirect_uri: str
     # Open this in the browser to start the login. It holds `state` and `nonce`.
     authorize_url: str
+    # The client it was made for. Another one refuses it.
+    issuer: str
+    client_id: str
 
     def to_dict(self) -> dict[str, str]:
         """For storing the attempt until the callback. It holds the secrets in plain text."""
@@ -66,12 +73,14 @@ class LoginAttempt:
             "code_verifier": self.code_verifier,
             "redirect_uri": self.redirect_uri,
             "authorize_url": self.authorize_url,
+            "issuer": self.issuer,
+            "client_id": self.client_id,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, str]) -> LoginAttempt:
         """The attempt that `to_dict` was made from."""
-        names = ("state", "nonce", "code_verifier", "redirect_uri", "authorize_url")
+        names = cls.__slots__
         if not isinstance(data, dict) or not all(isinstance(data.get(n), str) and data[n] for n in names):
             raise InvalidArgument("not a stored login attempt")
         return cls(**{n: data[n] for n in names})
@@ -91,25 +100,47 @@ class TokenAnswer:
         return "TokenAnswer(<redacted>)"
 
 
-def sign_in_provider(issuer_url: str, http_get: HttpGet) -> Provider:
-    parts = parse_url(issuer_url)
-    if parts is None or parts.query:
-        raise InvalidArgument("the issuer is not an https address")
-    if parts.scheme != "https" and parts.hostname not in LOCAL_HOSTS:
-        raise InvalidArgument("the issuer must use https, except on this machine")
-    return Provider(issuer_url, lambda url: safe_call(http_get, url))
+def is_usable(value: object) -> bool:
+    # A lone surrogate cannot be encoded, and the UnicodeError would hold the value.
+    return isinstance(value, str) and bool(value.strip()) and not re.search("[\ud800-\udfff]", value)
+
+
+def scope_text(scopes: Sequence[str] | None) -> str:
+    scope = " ".join(DEFAULT_SCOPES if scopes is None else scopes)
+    if "openid" not in scope.split(" "):
+        raise InvalidArgument("scopes must hold openid")
+    return scope
 
 
 def with_query(endpoint: str, params: dict[str, str]) -> str:
     return f"{endpoint}{'&' if '?' in endpoint else '?'}{urlencode(params)}"
 
 
-def check_callback(attempt: LoginAttempt, state: object, iss: str | None, issuer_url: str) -> None:
+def check_callback(
+    attempt: LoginAttempt, state: object, iss: object, issuer_url: str, client_id: str
+) -> None:
     """Runs before any request."""
+    if not same_issuer(attempt.issuer, issuer_url) or attempt.client_id != client_id:
+        raise AttemptMismatch
     if not same_secret(state, attempt.state):
         raise StateMismatch
-    if iss is not None and not (isinstance(iss, str) and same_issuer(iss, issuer_url)):
+    if not isinstance(iss, str) or not same_issuer(iss, issuer_url):
         raise CallbackIssuerMismatch
+
+
+def check_code(code: object) -> None:
+    if not is_usable(code):
+        raise InvalidArgument("the code is empty or not text")
+
+
+@contextlib.contextmanager
+def after_sending() -> Iterator[None]:
+    """For what is fetched to check an answer: the code or refresh token went out before it."""
+    try:
+        yield
+    except Unavailable as e:
+        e.request_sent = True
+        raise
 
 
 def post_once(post: Callable[[], tuple[int, str]]) -> tuple[int, str]:
@@ -151,11 +182,11 @@ def post_for_tokens(post: Callable[[], tuple[int, str]]) -> TokenAnswer:
     if not isinstance(id_token, str | None) or not isinstance(refresh_token, str | None):
         raise MalformedTokenResponse("a token is not text")
     expires_in = document.get("expires_in")
-    if not isinstance(expires_in, int | None) or isinstance(expires_in, bool):
-        raise MalformedTokenResponse("expires_in is not a number")
+    if not isinstance(expires_in, int) or isinstance(expires_in, bool) or expires_in < 0:
+        expires_in = None
     return TokenAnswer(access_token, id_token or None, refresh_token or None, expires_in)
 
 
 def check_id_token(provider: Provider, token: str, client_id: str, nonce: str) -> IdClaims:
-    issuer = provider.discovery().issuer
-    return verify_id_token(token, provider.keys_for(token), issuer, client_id, nonce, time.time())
+    jwks = provider.keys_for(token)
+    return verify_id_token(token, jwks, provider.issuer, client_id, nonce, time.time())

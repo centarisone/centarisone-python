@@ -15,6 +15,8 @@ _REASONS = {
     "wrong_issuer": RejectReason.WRONG_ISSUER,
     "expired": RejectReason.EXPIRED,
     "wrong_audience": RejectReason.WRONG_AUDIENCE,
+    "not_yet_valid": RejectReason.NOT_YET_VALID,
+    "malformed_claims": RejectReason.MALFORMED_CLAIMS,
 }
 
 
@@ -50,6 +52,7 @@ def test_matches_spec_fixture(case):
         assert claims.org_id == expected.get("org_id")
         assert claims.roles == expected.get("roles", [])
         assert claims.permissions == expected.get("permissions", [])
+        assert claims.nbf == expected.get("nbf")
     else:
         with pytest.raises(VerifyError) as exc_info:
             verify_with_jwks(
