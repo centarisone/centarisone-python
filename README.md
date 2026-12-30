@@ -185,4 +185,4 @@ A browser that disconnects cancels the request, but not the thread. With a bare 
 
 ## Development
 
-`make check` runs everything. The behavior is decided in [`contract/auth/`](contract/auth/README.md), a copy of `auth/` in the `openapi` repository. `make contract-refresh` takes a new copy.
+`make check` runs the checks. The behavior is decided in [`contract/auth/`](contract/auth/README.md), a copy of `auth/` in the `openapi` repository. How to make a change is in [CONTRIBUTING.md](CONTRIBUTING.md), and what must hold in [CONSTRAINTS.md](CONSTRAINTS.md).
