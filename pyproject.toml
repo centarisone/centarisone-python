@@ -7,7 +7,10 @@ license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = ["pyjwt[crypto]>=2.12"]
-classifiers = ["Private :: Do Not Upload", "Typing :: Typed"]
+classifiers = ["Typing :: Typed"]
+
+[project.urls]
+Repository = "https://github.com/centarisone/centarisone-python"
 
 [dependency-groups]
 dev = ["pytest>=8.3", "ruff>=0.12"]

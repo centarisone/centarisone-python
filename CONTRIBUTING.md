@@ -21,3 +21,9 @@ The tests fail on a changed, missing or extra file, and on a vector case that no
 ## Tags
 
 release-please makes the releases. It sets the version and the changelog.
+
+## Release
+
+1. Merge the release-please pull request after its checks pass.
+2. Approve the `release` environment when the tag workflow asks for approval.
+3. If the cause is temporary, run the failed jobs again. If the code or workflow is wrong, merge a fix and release the next version. A version already uploaded to the registry can never be uploaded again.

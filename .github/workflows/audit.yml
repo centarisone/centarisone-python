@@ -1,0 +1,28 @@
+name: audit
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  schedule:
+    - cron: '0 1 * * 1'
+
+concurrency:
+  group: audit-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - name: Export locked runtime dependencies
+        run: uv export --locked --no-dev --format requirements-txt --output-file "$RUNNER_TEMP/requirements.txt"
+      - name: Audit locked dependencies
+        run: uv tool run --from pip-audit==2.9.0 pip-audit -r "$RUNNER_TEMP/requirements.txt"

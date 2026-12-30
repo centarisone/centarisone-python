@@ -9,23 +9,25 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-please-${{ github.repository }}
+  cancel-in-progress: false
+
 jobs:
   release:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # Two pushes close together must not race on the same Release PR.
-    concurrency:
-      group: release-please-${{ github.repository }}
-      cancel-in-progress: false
     steps:
       - name: Get a write token from the GitHub App
         id: token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ secrets.CENTARISONE_CLIENT_ID }}
           private-key: ${{ secrets.CENTARISONE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
 
-      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+      - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
         with:
           token: ${{ steps.token.outputs.token }}
           config-file: release-please-config.json
@@ -42,17 +44,20 @@ jobs:
     steps:
       - name: Get a write token from the GitHub App
         id: token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ secrets.CENTARISONE_CLIENT_ID }}
           private-key: ${{ secrets.CENTARISONE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
 
       - name: Find the open release-please branch
         id: branch
         env:
           GH_TOKEN: ${{ steps.token.outputs.token }}
+          REPOSITORY: ${{ github.repository }}
         run: |
-          branch=$(gh pr list --repo "${{ github.repository }}" --state open --json headRefName \
+          branch=$(gh pr list --repo "$REPOSITORY" --state open --json headRefName \
             --jq '[.[] | select(.headRefName | startswith("release-please--branches--main")) | .headRefName] | first // ""')
           echo "branch=$branch" >> "$GITHUB_OUTPUT"
 
@@ -61,6 +66,7 @@ jobs:
         with:
           token: ${{ steps.token.outputs.token }}
           ref: ${{ steps.branch.outputs.branch }}
+          persist-credentials: false
 
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         if: steps.branch.outputs.branch != ''
@@ -69,6 +75,8 @@ jobs:
         if: steps.branch.outputs.branch != ''
         env:
           BRANCH: ${{ steps.branch.outputs.branch }}
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          REPOSITORY: ${{ github.repository }}
         run: |
           uv lock
           if ! git diff --quiet -- uv.lock; then
@@ -76,5 +84,5 @@ jobs:
             git config user.email "voc-ci-release[bot]@users.noreply.github.com"
             git add uv.lock
             git commit -m "chore: sync uv.lock for release"
-            git push origin "HEAD:$BRANCH"
+            git push "https://x-access-token:$GH_TOKEN@github.com/$REPOSITORY.git" "HEAD:$BRANCH"
           fi
