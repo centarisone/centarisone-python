@@ -29,4 +29,4 @@ The quality bar of `centarisone-python`, enforced by CI on every pull request. `
 - Add a lint suppression without a reason comment.
 - Edit `contract/auth/` by hand. It is a copy ([how to change it](CONTRIBUTING.md#change-the-contract)): `tests/test_contract.py`.
 - Edit `version`, `CHANGELOG.md` or the manifest of release-please by hand.
-- Publish to a registry from this repo.
+- Publish to a registry by hand. Only the workflow `publish` does it, from a tag.
