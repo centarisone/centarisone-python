@@ -9,7 +9,7 @@ from urllib.parse import parse_qsl, urlsplit
 import pytest
 from fake_issuer import CLIENT_ID, CLIENT_SECRET, PERSON, PROJECT, Answer, jwk, private_key
 
-from centarisone.core import DiscoveryError, IssuerMismatchError
+from centarisone.core import DiscoveryError, HttpTransport, IssuerMismatchError
 from centarisone.core.errors import FetchUnavailable
 from centarisone.web import (
     AttemptMismatch,
@@ -117,6 +117,23 @@ def test_a_service_needs_no_redirect_uri(service_settings, issuer):
     assert CLIENT_SECRET not in sent.body
 
 
+def test_a_service_can_bring_its_own_transport(service_settings, issuer):
+    asked = []
+
+    def http_get(url):
+        asked.append(url)
+        return HttpTransport().get(url)
+
+    def http_post_form(url, form, authorization):
+        asked.append(url)
+        return HttpTransport().post_form(url, form, authorization)
+
+    service = ServiceClient(**service_settings, http_get=http_get, http_post_form=http_post_form)
+    service.client_credentials()
+    assert [url.removeprefix(issuer.url) for url in asked] == [DISCOVERY, "/oauth/v2/keys", TOKEN]
+    assert repr(service) == f"ServiceClient(issuer_url={issuer.url!r}, client_id={CLIENT_ID!r})"
+
+
 def test_a_service_refuses_the_token_of_a_person(service_settings, issuer):
     issuer.access_changes = {"sub": PERSON}
     with pytest.raises(VerifyError) as refused:
@@ -166,6 +183,56 @@ def test_is_available_says_no_after_3_seconds(settings):
         assert 2.9 < time.monotonic() - started < 5
     finally:
         release.set()
+
+
+def test_many_callers_share_one_request_while_centarisone_hangs(settings):
+    release = threading.Event()
+    asked = []
+
+    def stuck(url):
+        asked.append(url)
+        release.wait(20)
+        return 200, "{}"
+
+    web = WebClient(**settings, http_get=stuck)
+    try:
+        started = time.monotonic()
+        with ThreadPoolExecutor(20) as pool:
+            assert not any(pool.map(lambda _: web.is_available(), range(40)))
+        assert time.monotonic() - started < 5
+        assert len(asked) == 1
+        assert [t.daemon for t in threading.enumerate() if t.name == "centarisone-available"] == [True]
+    finally:
+        release.set()
+
+
+def test_is_available_starts_again_after_a_request_that_never_ends(settings, monkeypatch):
+    monkeypatch.setattr("centarisone.core.probe.WAIT_SECS", 0.1)
+    monkeypatch.setattr("centarisone.core.probe.GIVE_UP_SECS", 0.2)
+    release = threading.Event()
+    asked = []
+
+    def stuck(url):
+        asked.append(url)
+        release.wait(20)
+        return 200, "{}"
+
+    web = WebClient(**settings, http_get=stuck)
+    try:
+        assert not web.is_available()
+        time.sleep(0.15)
+        assert not web.is_available()
+        assert len(asked) == 2
+    finally:
+        release.set()
+
+
+def test_is_available_without_a_thread_to_spare(web, monkeypatch):
+    def refuse(self):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", refuse)
+    assert not web.is_available()
 
 
 def test_client_credentials_for_another_subject(web, issuer):

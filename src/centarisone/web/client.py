@@ -134,8 +134,7 @@ class _SecretClient:
 
     def _ask_for_tokens(self, form: dict[str, str]) -> TokenAnswer:
         endpoint = self._provider.discovery().token_endpoint
-        # Codes and refresh tokens work once, so none is spent while the keys to check the answer
-        # cannot be had.
+        # A code or refresh token works once, so none is spent without the keys to check the answer.
         self._provider.keys.warm()
         return post_for_tokens(lambda: self._http_post_form(endpoint, form, self._authorization))
 
@@ -182,9 +181,9 @@ class WebClient(_SecretClient):
         http_get: HttpGet | None = None,
         http_post_form: HttpPostFormAuthorized | None = None,
     ) -> None:
-        super().__init__(issuer_url, client_id, client_secret, project_number, http_get, http_post_form)
         if not is_web_redirect_uri(redirect_uri):
             raise InvalidArgument("redirect_uri must use https, except on this machine")
+        super().__init__(issuer_url, client_id, client_secret, project_number, http_get, http_post_form)
         self._redirect_uri = redirect_uri
 
     def is_available(self) -> bool:

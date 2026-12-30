@@ -97,7 +97,7 @@ token = service.client_credentials()
 headers = {"Authorization": f"Bearer {token.access_token}"}
 ```
 
-The SDK keeps no token, and there is no refresh token: ask again before `token.expires_in` seconds are over. A `WebClient` has `client_credentials()` too.
+The SDK keeps no token, and there is no refresh token: ask again before `token.access_claims.exp`, in seconds since 1970. A `WebClient` has `client_credentials()` too.
 
 ## Desktop program
 

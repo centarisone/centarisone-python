@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import queue
 import threading
 import time
 from collections.abc import Callable
@@ -22,6 +21,7 @@ from .errors import (
 from .http import MAX_ANSWER_BYTES, HttpGet
 from .jwks import CachedJwks, JwkSet
 from .jwt import header_kid
+from .probe import Probe
 from .safe_call import safe_call
 from .single_flight import SingleFlight
 from .text import parse_json, parse_url
@@ -32,7 +32,6 @@ LOCAL_HOSTS = ("127.0.0.1", "::1", "localhost")
 JWKS_CACHE_TTL_SECS = 300
 DISCOVERY_TTL_SECS = 3600
 DISCOVERY_RETRY_SECS = 60
-AVAILABLE_LIMIT_SECS = 3
 
 
 def checked_issuer(issuer_url: str) -> str:
@@ -64,6 +63,7 @@ class Provider:
         self._found: Discovery | None = None
         self._read_again_at = 0.0
         self._flight = SingleFlight[Discovery]()
+        self._probe = Probe(self._read_document)
 
     def discovery(self) -> Discovery:
         with self._lock:
@@ -102,22 +102,7 @@ class Provider:
 
     def is_available(self) -> bool:
         """Asks the issuer now, whatever is in the cache."""
-        answer: queue.SimpleQueue[bool] = queue.SimpleQueue()
-
-        def ask() -> None:
-            try:
-                self._read_document()
-            except Exception:
-                answer.put(False)
-            else:
-                answer.put(True)
-
-        try:
-            # `HttpGet` has no limit for one request, so it runs on a thread of its own.
-            threading.Thread(target=ask, name="centarisone-available", daemon=True).start()
-            return answer.get(timeout=AVAILABLE_LIMIT_SECS)
-        except (queue.Empty, RuntimeError):
-            return False
+        return self._probe.is_good()
 
     def _discover(self) -> Discovery:
         return self._found or self._read()
@@ -131,8 +116,7 @@ class Provider:
 
     def _read_document(self) -> Discovery:
         found = parse_discovery(self._get_json(f"{self.issuer_url}/.well-known/openid-configuration"))
-        # OIDC Discovery 1.0 section 4.3: a response from the wrong (or a compromised) server could
-        # otherwise redirect trust elsewhere.
+        # OIDC Discovery 1.0 section 4.3: another server could otherwise take over the trust.
         if not same_issuer(found.issuer, self.issuer_url):
             raise IssuerMismatchError(configured=self.issuer_url, discovered=found.issuer)
         return found
