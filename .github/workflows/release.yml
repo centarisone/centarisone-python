@@ -25,6 +25,7 @@ jobs:
           client-id: ${{ secrets.CENTARISONE_CLIENT_ID }}
           private-key: ${{ secrets.CENTARISONE_APP_PRIVATE_KEY }}
           permission-contents: write
+          permission-issues: write
           permission-pull-requests: write
 
       - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
@@ -49,7 +50,7 @@ jobs:
           client-id: ${{ secrets.CENTARISONE_CLIENT_ID }}
           private-key: ${{ secrets.CENTARISONE_APP_PRIVATE_KEY }}
           permission-contents: write
-          permission-pull-requests: write
+          permission-pull-requests: read
 
       - name: Find the open release-please branch
         id: branch
@@ -57,8 +58,8 @@ jobs:
           GH_TOKEN: ${{ steps.token.outputs.token }}
           REPOSITORY: ${{ github.repository }}
         run: |
-          branch=$(gh pr list --repo "$REPOSITORY" --state open --json headRefName \
-            --jq '[.[] | select(.headRefName | startswith("release-please--branches--main")) | .headRefName] | first // ""')
+          branch=$(gh pr list --repo "$REPOSITORY" --state open --limit 100 --json headRefName,isCrossRepository \
+            --jq '[.[] | select((.isCrossRepository | not) and (.headRefName | startswith("release-please--branches--main"))) | .headRefName] | first // ""')
           echo "branch=$branch" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -71,14 +72,17 @@ jobs:
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         if: steps.branch.outputs.branch != ''
 
-      - name: Relock and push when needed
+      - name: Relock
+        if: steps.branch.outputs.branch != ''
+        run: uv lock
+
+      - name: Push the lock file when it changed
         if: steps.branch.outputs.branch != ''
         env:
           BRANCH: ${{ steps.branch.outputs.branch }}
           GH_TOKEN: ${{ steps.token.outputs.token }}
           REPOSITORY: ${{ github.repository }}
         run: |
-          uv lock
           if ! git diff --quiet -- uv.lock; then
             git config user.name "voc-ci-release[bot]"
             git config user.email "voc-ci-release[bot]@users.noreply.github.com"
