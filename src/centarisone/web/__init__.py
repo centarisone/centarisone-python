@@ -1,4 +1,4 @@
-"""Sign-in for a web application: a server that keeps a client secret."""
+"""For a server that keeps a client secret: sign-in, and tokens of its own service account."""
 
 from centarisone._sign_in import LoginAttempt
 from centarisone.core.errors import (
@@ -27,7 +27,7 @@ from centarisone.verify import (
     VerifyError,
 )
 
-from .client import RefreshedTokens, ServiceToken, WebClient, WebTokens, is_web_redirect_uri
+from .client import RefreshedTokens, ServiceClient, ServiceToken, WebClient, WebTokens, is_web_redirect_uri
 
 __all__ = [
     "AccessClaims",
@@ -48,6 +48,7 @@ __all__ = [
     "Organization",
     "RefreshedTokens",
     "RejectReason",
+    "ServiceClient",
     "ServiceToken",
     "SignInError",
     "StateMismatch",

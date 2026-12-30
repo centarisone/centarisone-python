@@ -21,6 +21,7 @@ from .errors import (
 from .http import MAX_ANSWER_BYTES, HttpGet
 from .jwks import CachedJwks, JwkSet
 from .jwt import header_kid
+from .probe import Probe
 from .safe_call import safe_call
 from .single_flight import SingleFlight
 from .text import parse_json, parse_url
@@ -62,6 +63,7 @@ class Provider:
         self._found: Discovery | None = None
         self._read_again_at = 0.0
         self._flight = SingleFlight[Discovery]()
+        self._probe = Probe(self._read_document)
 
     def discovery(self) -> Discovery:
         with self._lock:
@@ -98,18 +100,25 @@ class Provider:
         except UnknownKidError:
             return JwkSet()
 
+    def is_available(self) -> bool:
+        """Asks the issuer now, whatever is in the cache."""
+        return self._probe.is_good()
+
     def _discover(self) -> Discovery:
         return self._found or self._read()
 
     def _read(self) -> Discovery:
-        found = parse_discovery(self._get_json(f"{self.issuer_url}/.well-known/openid-configuration"))
-        # OIDC Discovery 1.0 section 4.3: a response from the wrong (or a compromised) server could
-        # otherwise redirect trust elsewhere.
-        if not same_issuer(found.issuer, self.issuer_url):
-            raise IssuerMismatchError(configured=self.issuer_url, discovered=found.issuer)
+        found = self._read_document()
         with self._lock:
             self._found = found
             self._read_again_at = self._clock() + DISCOVERY_TTL_SECS
+        return found
+
+    def _read_document(self) -> Discovery:
+        found = parse_discovery(self._get_json(f"{self.issuer_url}/.well-known/openid-configuration"))
+        # OIDC Discovery 1.0 section 4.3: another server could otherwise take over the trust.
+        if not same_issuer(found.issuer, self.issuer_url):
+            raise IssuerMismatchError(configured=self.issuer_url, discovered=found.issuer)
         return found
 
     def _fetch_keys(self) -> JwkSet:

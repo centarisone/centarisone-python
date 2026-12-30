@@ -13,7 +13,7 @@ from fake_issuer import CLIENT_ID, CLIENT_SECRET, DESKTOP_CLIENT_ID, PROJECT, An
 from centarisone.core import HttpTransport, Unavailable
 from centarisone.pkce import PkceClient
 from centarisone.verify import Resource, check_permission
-from centarisone.web import CentarisoneError, LoginAttempt, WebClient
+from centarisone.web import CentarisoneError, LoginAttempt, ServiceClient, WebClient
 
 MARK = "SENTINEL"
 SECRET = f"{MARK}-secret:+"
@@ -109,6 +109,9 @@ def test_no_secret_comes_out(issuer, monkeypatch, caplog, capfd, name):
         project_number=PROJECT,
         **own,
     )
+    service = ServiceClient(
+        issuer_url=issuer.url, client_id=CLIENT_ID, client_secret=SECRET, project_number=PROJECT, **own
+    )
     desktop = PkceClient(issuer.url, DESKTOP_CLIENT_ID, **own)
     post_json = own.get("http_post_form", HttpTransport().post_json_bearer)
     calls = [
@@ -123,13 +126,15 @@ def test_no_secret_comes_out(issuer, monkeypatch, caplog, capfd, name):
         lambda: web.refresh(f"{MARK}-rt\udc80"),
         lambda: web.revoke(f"{MARK}-rt"),
         web.client_credentials,
+        web.is_available,
+        service.client_credentials,
         lambda: desktop.exchange_code(attempt_for(DESKTOP_CLIENT_ID), f"{MARK}-code", state, iss),
         lambda: desktop.exchange_code(attempt_for(DESKTOP_CLIENT_ID), f"{MARK}-code", f"{MARK}-other", iss),
         lambda: LoginAttempt.from_dict({"state": MARK}),
         lambda: check_permission(post_json, issuer.url, f"{MARK}.a.b", "p", Resource("t", "1", {}), {}),
         lambda: check_permission(post_json, issuer.url, f"{MARK} a", "p", Resource("t", "1", {}), {}),
     ]
-    shown, errors = [repr(web), repr(desktop), repr(attempt), str(attempt), f"{attempt!r}"], 0
+    shown, errors = [repr(web), repr(service), repr(desktop), repr(attempt), str(attempt), f"{attempt!r}"], 0
     for call in calls:
         try:
             shown.append(repr(call()))

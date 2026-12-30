@@ -3,7 +3,7 @@ name: ci
 # Self-contained: a public repo can't call a reusable workflow kept in a private one.
 on:
   push:
-    branches: [main, develop]
+    branches: [main]
   pull_request:
 
 permissions:

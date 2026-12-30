@@ -93,7 +93,80 @@ def _basic(client_id: str, client_secret: str) -> str:
     return "Basic " + base64.b64encode(pair.encode("ascii")).decode("ascii")
 
 
-class WebClient:
+class _SecretClient:
+    """What every client with a secret shares."""
+
+    def __init__(
+        self,
+        issuer_url: str,
+        client_id: str,
+        client_secret: str,
+        project_number: str,
+        http_get: HttpGet | None,
+        http_post_form: HttpPostFormAuthorized | None,
+    ) -> None:
+        if not is_usable(client_id):
+            raise InvalidArgument("client_id is empty or not text")
+        if not is_usable(client_secret):
+            raise InvalidArgument("client_secret is empty or not text")
+        if not _is_sixteen_digits(project_number):
+            raise InvalidArgument("project_number is not 16 digits")
+        transport = HttpTransport()
+        self._client_id = client_id
+        self._authorization = _basic(client_id, client_secret)
+        self._project_number = project_number
+        self._provider = Provider(issuer_url, http_get or transport.get)
+        self._http_post_form = http_post_form or transport.post_form
+
+    def __repr__(self) -> str:
+        name = type(self).__name__
+        return f"{name}(issuer_url={self._provider.issuer_url!r}, client_id={self._client_id!r})"
+
+    def client_credentials(self) -> ServiceToken:
+        """A checked token for the application's own service account. There is no refresh token: ask
+        again before it expires."""
+        answer = self._ask_for_tokens({"grant_type": "client_credentials"})
+        return ServiceToken(
+            access_token=answer.access_token,
+            expires_in=answer.expires_in,
+            access_claims=self._check_access_token(answer.access_token, subject=self._client_id),
+        )
+
+    def _ask_for_tokens(self, form: dict[str, str]) -> TokenAnswer:
+        endpoint = self._provider.discovery().token_endpoint
+        # A code or refresh token works once, so none is spent without the keys to check the answer.
+        self._provider.keys.warm()
+        return post_for_tokens(lambda: self._http_post_form(endpoint, form, self._authorization))
+
+    def _check_access_token(self, token: str, subject: str | None = None) -> AccessClaims:
+        with after_sending():
+            jwks = self._provider.keys_for(token, just_issued=True)
+        claims = verify_with_jwks(token, jwks, self._provider.issuer, self._project_number, time.time())
+        if claims.client_id != self._client_id:
+            raise VerifyError(RejectReason.WRONG_CLIENT)
+        if subject is not None and claims.sub != subject:
+            raise VerifyError(RejectReason.WRONG_SUBJECT)
+        return claims
+
+
+class ServiceClient(_SecretClient):
+    """Gets tokens for the service account of an application that signs nobody in, such as a job.
+    It keeps no token. Make one and share it between threads."""
+
+    def __init__(
+        self,
+        *,
+        issuer_url: str,
+        client_id: str,
+        client_secret: str,
+        project_number: str,
+        http_get: HttpGet | None = None,
+        http_post_form: HttpPostFormAuthorized | None = None,
+    ) -> None:
+        super().__init__(issuer_url, client_id, client_secret, project_number, http_get, http_post_form)
+
+
+class WebClient(_SecretClient):
     """Signs people in to one application. It makes no request until it is used, stores no token
     and sets no cookie. Make one and share it between threads: it caches discovery and the keys."""
 
@@ -108,24 +181,16 @@ class WebClient:
         http_get: HttpGet | None = None,
         http_post_form: HttpPostFormAuthorized | None = None,
     ) -> None:
-        if not is_usable(client_id):
-            raise InvalidArgument("client_id is empty or not text")
-        if not is_usable(client_secret):
-            raise InvalidArgument("client_secret is empty or not text")
         if not is_web_redirect_uri(redirect_uri):
             raise InvalidArgument("redirect_uri must use https, except on this machine")
-        if not _is_sixteen_digits(project_number):
-            raise InvalidArgument("project_number is not 16 digits")
-        transport = HttpTransport()
-        self._client_id = client_id
-        self._authorization = _basic(client_id, client_secret)
+        super().__init__(issuer_url, client_id, client_secret, project_number, http_get, http_post_form)
         self._redirect_uri = redirect_uri
-        self._project_number = project_number
-        self._provider = Provider(issuer_url, http_get or transport.get)
-        self._http_post_form = http_post_form or transport.post_form
 
-    def __repr__(self) -> str:
-        return f"WebClient(issuer_url={self._provider.issuer_url!r}, client_id={self._client_id!r})"
+    def is_available(self) -> bool:
+        """Asks Centarisone now, for at most 3 seconds. Call it before a sign-in or a sign-out, to
+        show a message of your own when it is down. `True` says that Centarisone answers, not that
+        it ended a session."""
+        return self._provider.is_available()
 
     def begin_login(
         self,
@@ -224,15 +289,6 @@ class WebClient:
             access_claims=self._check_access_token(answer.access_token),
         )
 
-    def client_credentials(self) -> ServiceToken:
-        """A token for the application's own service account."""
-        answer = self._ask_for_tokens({"grant_type": "client_credentials"})
-        return ServiceToken(
-            access_token=answer.access_token,
-            expires_in=answer.expires_in,
-            access_claims=self._check_access_token(answer.access_token, subject=self._client_id),
-        )
-
     def revoke(self, refresh_token: str) -> None:
         """Ends the refresh token. Sent once."""
         if not is_usable(refresh_token):
@@ -255,20 +311,3 @@ class WebClient:
         params = {"client_id": self._client_id}
         params |= {name: value for name, value in optional.items() if value is not None}
         return with_query(endpoint, params)
-
-    def _ask_for_tokens(self, form: dict[str, str]) -> TokenAnswer:
-        endpoint = self._provider.discovery().token_endpoint
-        # Codes and refresh tokens work once, so none is spent while the keys to check the answer
-        # cannot be had.
-        self._provider.keys.warm()
-        return post_for_tokens(lambda: self._http_post_form(endpoint, form, self._authorization))
-
-    def _check_access_token(self, token: str, subject: str | None = None) -> AccessClaims:
-        with after_sending():
-            jwks = self._provider.keys_for(token, just_issued=True)
-        claims = verify_with_jwks(token, jwks, self._provider.issuer, self._project_number, time.time())
-        if claims.client_id != self._client_id:
-            raise VerifyError(RejectReason.WRONG_CLIENT)
-        if subject is not None and claims.sub != subject:
-            raise VerifyError(RejectReason.WRONG_SUBJECT)
-        return claims
