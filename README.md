@@ -4,7 +4,7 @@ Sign-in, token checks and permission checks for CentarisOne, in one package. In 
 
 | Import | For |
 | --- | --- |
-| `centarisone.web` | A web application that keeps a client secret |
+| `centarisone.web` | A web application or a service that keeps a client secret |
 | `centarisone.pkce` | A program on the person's own machine. It takes no secret |
 | `centarisone.verify` | An API that checks access tokens and permissions |
 | `centarisone.core` | Discovery, keys, signatures and the HTTP transport under the others |
@@ -61,9 +61,6 @@ else:
 newer = client.refresh(tokens.refresh_token)  # store newer.refresh_token before anything else
 client.revoke(newer.refresh_token)
 redirect(client.sign_out_url(id_token=tokens.id_token, return_to="https://app.example.com/bye"))
-
-# The application's own service account
-client.client_credentials().access_token
 ```
 
 `attempts`, `session`, `query`, `request`, `response`, `redirect`, `abort` and `show` stand for what your application and its framework have.
@@ -78,6 +75,29 @@ What your application must do:
 - Let one refresh run at a time for each sign-in, also across processes. Using a refresh token twice ends the whole sign-in. Store the new one first.
 - When `exchange_code` or `refresh` fails with `Unavailable`, look at `request_sent`. `False`: the code or token did not go out, so try again. For `exchange_code`, call it again with the attempt you still hold, or put the attempt back in the store. `True`: it may be used up, and a second use ends the whole sign-in, so the person signs in again. Every other `CoreError` comes before the request.
 - Compare `newer.access_claims.sub` with the person who is signed in.
+
+Before a sign-in and a sign-out, `client.is_available()` asks CentarisOne whether it answers, for at most 3 seconds, so that you can show a message of your own when it is down. It does not say that CentarisOne ended a session.
+
+## Service
+
+A job or an API that signs nobody in uses the service account of its own application. It needs no redirect address.
+
+```python
+import os
+
+from centarisone.web import ServiceClient
+
+service = ServiceClient(
+    issuer_url="https://auth.example.com",
+    client_id=os.environ["CENTARISONE_CLIENT_ID"],
+    client_secret=os.environ["CENTARISONE_CLIENT_SECRET"],
+    project_number="1234567890123456",
+)
+token = service.client_credentials()
+headers = {"Authorization": f"Bearer {token.access_token}"}
+```
+
+The SDK keeps no token, and there is no refresh token: ask again before `token.expires_in` seconds are over. A `WebClient` has `client_credentials()` too.
 
 ## Desktop program
 

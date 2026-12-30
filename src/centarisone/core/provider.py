@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import queue
 import threading
 import time
 from collections.abc import Callable
@@ -31,6 +32,7 @@ LOCAL_HOSTS = ("127.0.0.1", "::1", "localhost")
 JWKS_CACHE_TTL_SECS = 300
 DISCOVERY_TTL_SECS = 3600
 DISCOVERY_RETRY_SECS = 60
+AVAILABLE_LIMIT_SECS = 3
 
 
 def checked_issuer(issuer_url: str) -> str:
@@ -98,18 +100,41 @@ class Provider:
         except UnknownKidError:
             return JwkSet()
 
+    def is_available(self) -> bool:
+        """Asks the issuer now, whatever is in the cache."""
+        answer: queue.SimpleQueue[bool] = queue.SimpleQueue()
+
+        def ask() -> None:
+            try:
+                self._read_document()
+            except Exception:
+                answer.put(False)
+            else:
+                answer.put(True)
+
+        try:
+            # `HttpGet` has no limit for one request, so it runs on a thread of its own.
+            threading.Thread(target=ask, name="centarisone-available", daemon=True).start()
+            return answer.get(timeout=AVAILABLE_LIMIT_SECS)
+        except (queue.Empty, RuntimeError):
+            return False
+
     def _discover(self) -> Discovery:
         return self._found or self._read()
 
     def _read(self) -> Discovery:
+        found = self._read_document()
+        with self._lock:
+            self._found = found
+            self._read_again_at = self._clock() + DISCOVERY_TTL_SECS
+        return found
+
+    def _read_document(self) -> Discovery:
         found = parse_discovery(self._get_json(f"{self.issuer_url}/.well-known/openid-configuration"))
         # OIDC Discovery 1.0 section 4.3: a response from the wrong (or a compromised) server could
         # otherwise redirect trust elsewhere.
         if not same_issuer(found.issuer, self.issuer_url):
             raise IssuerMismatchError(configured=self.issuer_url, discovered=found.issuer)
-        with self._lock:
-            self._found = found
-            self._read_again_at = self._clock() + DISCOVERY_TTL_SECS
         return found
 
     def _fetch_keys(self) -> JwkSet:

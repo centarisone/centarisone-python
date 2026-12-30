@@ -1,6 +1,7 @@
 """The web client against a fake issuer on loopback."""
 
 import json
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import parse_qsl, urlsplit
@@ -21,6 +22,7 @@ from centarisone.web import (
     MissingEndpoint,
     MissingIdToken,
     Organization,
+    ServiceClient,
     StateMismatch,
     Unavailable,
     UnexpectedAnswer,
@@ -28,6 +30,7 @@ from centarisone.web import (
     WebClient,
 )
 
+DISCOVERY = "/.well-known/openid-configuration"
 TOKEN = "/oauth/v2/token"
 REVOKE = "/oauth/v2/revoke"
 
@@ -96,6 +99,73 @@ def test_client_credentials(web, issuer):
     token = web.client_credentials()
     assert token.access_claims.sub == token.access_claims.client_id == CLIENT_ID
     assert issuer.token_requests()[0].form == {"grant_type": "client_credentials"}
+
+
+@pytest.fixture
+def service_settings(settings):
+    return {name: value for name, value in settings.items() if name != "redirect_uri"}
+
+
+def test_a_service_needs_no_redirect_uri(service_settings, issuer):
+    service = ServiceClient(**service_settings)
+    assert issuer.requests == []
+    token = service.client_credentials()
+    assert token.access_claims.sub == token.access_claims.client_id == CLIENT_ID
+    assert token.access_claims.aud == PROJECT
+    [sent] = issuer.token_requests()
+    assert sent.form == {"grant_type": "client_credentials"}
+    assert CLIENT_SECRET not in sent.body
+
+
+def test_a_service_refuses_the_token_of_a_person(service_settings, issuer):
+    issuer.access_changes = {"sub": PERSON}
+    with pytest.raises(VerifyError) as refused:
+        ServiceClient(**service_settings).client_credentials()
+    assert refused.value.reason == "wrong_subject"
+
+
+@pytest.mark.parametrize(
+    "wrong",
+    [
+        {"issuer_url": "http://auth.example.com"},
+        {"client_id": ""},
+        {"client_secret": " "},
+        {"project_number": "123456789012345"},
+    ],
+)
+def test_a_service_with_wrong_settings_is_refused(service_settings, wrong):
+    with pytest.raises(InvalidArgument, match=next(iter(wrong)).removesuffix("_url")):
+        ServiceClient(**service_settings | wrong)
+
+
+def test_is_available_asks_every_time(web, issuer):
+    assert web.is_available()
+    assert web.is_available()
+    assert len(issuer.sent_to(DISCOVERY)) == 2
+    issuer.answers[DISCOVERY] = Answer(503)
+    assert not web.is_available()
+    issuer.answers[DISCOVERY] = Answer(200, "{}")
+    assert not web.is_available()
+
+
+def test_is_available_with_a_transport_that_gives_no_text(settings, capfd):
+    assert not WebClient(**settings, http_get=lambda url: (200, None)).is_available()
+    assert capfd.readouterr().err == ""
+
+
+def test_is_available_says_no_after_3_seconds(settings):
+    release = threading.Event()
+
+    def stuck(url):
+        release.wait(20)
+        return 200, "{}"
+
+    started = time.monotonic()
+    try:
+        assert not WebClient(**settings, http_get=stuck).is_available()
+        assert 2.9 < time.monotonic() - started < 5
+    finally:
+        release.set()
 
 
 def test_client_credentials_for_another_subject(web, issuer):
