@@ -76,7 +76,7 @@ What your application must do:
 - When `exchange_code` or `refresh` fails with `Unavailable`, look at `request_sent`. `False`: the code or token did not go out, so try again. For `exchange_code`, call it again with the attempt you still hold, or put the attempt back in the store. `True`: it may be used up, and a second use ends the whole sign-in, so the person signs in again. Every other `CoreError` comes before the request.
 - Compare `newer.access_claims.sub` with the person who is signed in.
 
-Before a sign-in and a sign-out, `client.is_available()` asks CentarisOne whether it answers, for at most 3 seconds, so that you can show a message of your own when it is down. It does not say that CentarisOne ended a session.
+Before a sign-in and a sign-out, `client.is_available()` asks CentarisOne whether it answers, for at most 3 seconds, so that you can show a message of your own when it is down. It does not say that CentarisOne ended a session. If people share a computer, decide if a sign-out must also work while CentarisOne is down: it then ends your session, and the next sign-in can go through without a question. Each call can send a request and hold a worker for 3 seconds, so give an open route that calls it a rate limit.
 
 ## Service
 
