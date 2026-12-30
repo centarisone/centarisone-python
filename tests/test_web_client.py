@@ -198,7 +198,7 @@ def test_many_callers_share_one_request_while_centarisone_hangs(settings):
     try:
         started = time.monotonic()
         with ThreadPoolExecutor(20) as pool:
-            assert not any(pool.map(lambda _: web.is_available(), range(40)))
+            assert not any(pool.map(lambda _: web.is_available(), range(20)))
         assert time.monotonic() - started < 5
         assert len(asked) == 1
         assert [t.daemon for t in threading.enumerate() if t.name == "centarisone-available"] == [True]
@@ -206,22 +206,21 @@ def test_many_callers_share_one_request_while_centarisone_hangs(settings):
         release.set()
 
 
-def test_is_available_starts_again_after_a_request_that_never_ends(settings, monkeypatch):
-    monkeypatch.setattr("centarisone.core.probe.WAIT_SECS", 0.1)
-    monkeypatch.setattr("centarisone.core.probe.GIVE_UP_SECS", 0.2)
+def test_one_lost_request_does_not_answer_for_later_callers(settings, monkeypatch):
+    monkeypatch.setattr("centarisone.core.probe.WAIT_SECS", 0.2)
     release = threading.Event()
     asked = []
 
-    def stuck(url):
+    def lost_once(url):
         asked.append(url)
-        release.wait(20)
-        return 200, "{}"
+        if len(asked) == 1:
+            release.wait(20)
+        return HttpTransport().get(url)
 
-    web = WebClient(**settings, http_get=stuck)
+    web = WebClient(**settings, http_get=lost_once)
     try:
         assert not web.is_available()
-        time.sleep(0.15)
-        assert not web.is_available()
+        assert web.is_available()
         assert len(asked) == 2
     finally:
         release.set()

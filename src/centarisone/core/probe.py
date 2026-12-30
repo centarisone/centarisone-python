@@ -7,8 +7,6 @@ import time
 from collections.abc import Callable
 
 WAIT_SECS = 3
-# A request that still runs after this is given up, and the next caller starts another.
-GIVE_UP_SECS = 10
 
 
 class _Running:
@@ -19,8 +17,8 @@ class _Running:
 
 
 class Probe:
-    """One request at a time, shared by all callers, so that they do not pile up while the issuer
-    hangs. Nobody waits for one that has been running for `WAIT_SECS`."""
+    """All callers within `WAIT_SECS` share one request, so that they do not pile up while the
+    issuer hangs. After that it is given up, and the next caller starts another."""
 
     def __init__(self, ask: Callable[[], object]) -> None:
         self._ask = ask
@@ -30,7 +28,7 @@ class Probe:
     def is_good(self) -> bool:
         with self._lock:
             running = self._running
-            if running is None or running.ended.is_set() or _age(running) >= GIVE_UP_SECS:
+            if running is None or running.ended.is_set() or _age(running) >= WAIT_SECS:
                 running = self._running = self._start()
         running.ended.wait(max(WAIT_SECS - _age(running), 0))
         return running.good

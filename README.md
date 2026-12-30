@@ -181,6 +181,10 @@ The default transport gives up after 10 seconds, reads at most 1 MiB, follows no
 
 To use your own, for example for a proxy, give `http_get(url)` and `http_post_form(url, form, authorization)`, which return the status and the body as text. `PkceClient` calls `http_post_form(url, form)` without the third argument. Your transport must have a time limit for the whole call and a size limit, must not follow a redirect and must not retry: codes and refresh tokens work once. Whatever it raises becomes `Unavailable`, with `request_sent` true for the request that carries the code or token.
 
+### Servers that fork
+
+Make the clients in each worker process, or fork before you use one. A child process that is forked while a client works can inherit a lock that nobody opens.
+
 ### Async code
 
 The clients are safe to share between threads, and the calls block, so run them in a thread. Refresh and store in one shielded task:
