@@ -1,6 +1,6 @@
 [project]
 name = "centarisone"
-version = "0.1.0"
+version = "0.1.1"
 description = "CentarisOne SDK for Python: sign-in for web and desktop applications, access token checks and permission checks."
 readme = "README.md"
 license = "MIT"
