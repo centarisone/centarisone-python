@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.1](https://github.com/centarisone/centarisone-python/compare/v0.1.0...v0.1.1) (2026-12-31)
+
+
+### Documentation
+
+* **readme:** show how to install from PyPI ([4f6cdc0](https://github.com/centarisone/centarisone-python/commit/4f6cdc07b8fdb7d4b08771295024541cc4203098))
+* **readme:** show how to install from PyPI ([177bbaa](https://github.com/centarisone/centarisone-python/commit/177bbaaf703c66936d3bac8bd54501bd3b77016e))
+
 ## 0.1.0 (2026-12-31)
 
 
