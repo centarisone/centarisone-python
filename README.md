@@ -19,11 +19,19 @@ Docs: [Contributing](https://github.com/centarisone/centarisone-python/blob/main
 
 ## Install
 
-Install the package from PyPI with `uv`:
+The package is [`centarisone` on PyPI](https://pypi.org/project/centarisone/). Install it with `uv`:
 
 ```bash
 uv add centarisone
 ```
+
+Or with `pip`, in a virtual environment:
+
+```bash
+python -m pip install centarisone
+```
+
+Before 1.0, a minor version can change the API. To stay on one minor version, install `"centarisone~=0.1.0"`.
 
 To install an unreleased commit from GitHub:
 
