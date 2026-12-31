@@ -46,6 +46,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from centarisone.core import CoreError
 from centarisone.web import CentarisoneError, InvalidClient, LoginAttempt, Unavailable, WebClient
 
 ATTEMPT_TTL = 600.0
@@ -84,7 +85,7 @@ client = WebClient(
 
 
 def _put_attempt(attempt_id: str, data: dict[str, Any], expires_at: float) -> bool:
-    now = time.monotonic()
+    now = time.time()
     with store_lock:
         for key in [k for k, (_, exp) in attempts.items() if exp <= now]:
             del attempts[key]
@@ -99,7 +100,7 @@ def start_login() -> tuple[str, str]:
         raise RuntimeError("CentarisOne is unavailable.")
     attempt = client.begin_login()
     attempt_id = secrets.token_urlsafe(32)
-    if not _put_attempt(attempt_id, attempt.to_dict(), time.monotonic() + ATTEMPT_TTL):
+    if not _put_attempt(attempt_id, attempt.to_dict(), time.time() + ATTEMPT_TTL):
         raise RuntimeError("Too many pending sign-ins.")
     # Set attempt_id in an HttpOnly, Secure, SameSite=Lax cookie, then redirect to authorize_url.
     return attempt_id, attempt.authorize_url
@@ -120,7 +121,7 @@ def handle_callback(
     query: dict[str, str],
     previous_session_id: str | None = None,
 ) -> str:
-    now = time.monotonic()
+    now = time.time()
     with store_lock:
         item = attempts.get(attempt_id) if attempt_id else None
         if item is not None and item[1] <= now and attempt_id:
@@ -135,7 +136,7 @@ def handle_callback(
 
     with store_lock:
         taken = attempts.pop(attempt_id, None) if attempt_id else None
-    if taken is None or taken[1] <= time.monotonic():
+    if taken is None or taken[1] <= time.time():
         raise ValueError("Sign-in attempt was already used.")
     if "error" in query:
         raise RuntimeError(f"Sign-in was refused: {query['error']}")
@@ -150,7 +151,7 @@ def handle_callback(
             query.get("iss"),
         )
     except Unavailable as err:
-        if not err.request_sent and attempt_id and taken[1] > time.monotonic():
+        if not err.request_sent and attempt_id and taken[1] > time.time():
             _put_attempt(attempt_id, taken[0], taken[1])
         raise
 
@@ -195,6 +196,8 @@ def live_session(session_id: str) -> Session | None:
                 if sessions.get(session_id) is entry:
                     sessions.pop(session_id, None)
             return None
+        except CoreError:
+            raise
         except CentarisoneError:
             with store_lock:
                 if sessions.get(session_id) is entry:
@@ -233,7 +236,7 @@ def sign_out(session_id: str) -> str:
     return url
 ```
 
-The per-session lock works inside one process. With more than one server or worker process, use a lock in your shared store instead. Read the session again inside the lock, and update it only if it still exists.
+The per-session lock works inside one process. With more than one server or worker process, use a lock in your shared store instead. Read the session again inside the lock, and update it only if it still exists. If CentarisOne is down, waiting renewals try one after another, and your application sets its own time limit.
 
 If CentarisOne is down, do not clear the local session alone. On a shared computer, the session at CentarisOne stays open, so the next sign-in passes without a password.
 
@@ -247,6 +250,7 @@ What your application must do, because the SDK stores nothing and sets no cookie
 - Run one `refresh` at a time for each sign-in across processes, store the new refresh token first, and compare `newer.access_claims.sub` with the signed-in person.
 - When `exchange_code` or `refresh` raises `Unavailable`, inspect `err.request_sent`. If `False`, nothing was used up and you can retry. If `True`, the person signs in again.
 - Give an open route that calls `is_available()` a rate limit. Each call sends a request for at most 3 seconds.
+- Limit the login route for each address, because a full store refuses new sign-ins.
 
 ## Service
 
@@ -370,10 +374,12 @@ def desktop_sign_in(
                     return
                 used = True
             if "error" in params:
-                self.send_response(403)
-                self.end_headers()
                 outcome.append(RuntimeError(f"Sign-in was refused: {params['error']}"))
-                done.set()
+                try:
+                    self.send_response(403)
+                    self.end_headers()
+                finally:
+                    done.set()
                 return
             try:
                 tokens = desktop.exchange_code(
@@ -383,16 +389,20 @@ def desktop_sign_in(
                     params.get("iss"),
                 )
             except Exception as err:
-                self.send_response(502)
-                self.end_headers()
                 outcome.append(err)
-                done.set()
+                try:
+                    self.send_response(502)
+                    self.end_headers()
+                finally:
+                    done.set()
                 return
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(b"Signed in. You can close this window.")
             outcome.append(tokens)
-            done.set()
+            try:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"Signed in. You can close this window.")
+            finally:
+                done.set()
 
         def log_message(self, format: str, *args: object) -> None:
             return
