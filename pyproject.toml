@@ -23,7 +23,7 @@ build-backend = "hatchling.build"
 packages = ["src/centarisone"]
 
 [tool.hatch.build.targets.sdist]
-include = ["/src", "/tests", "/contract", "/README.md", "/LICENSE"]
+only-include = ["src/centarisone", "pyproject.toml", "README.md", "LICENSE"]
 
 [tool.ruff]
 line-length = 110
