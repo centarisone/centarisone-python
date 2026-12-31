@@ -1,22 +1,32 @@
 [project]
 name = "centarisone"
 version = "0.1.0"
-description = "Centarisone SDK for Python: sign-in for web and desktop applications, access token checks and permission checks."
+description = "CentarisOne SDK for Python: sign-in for web and desktop applications, access token checks and permission checks."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = ["pyjwt[crypto]>=2.12"]
-classifiers = ["Typing :: Typed"]
+keywords = ["centarisone", "oidc", "oauth2", "pkce", "jwt", "auth", "authentication", "authorization"]
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Typing :: Typed",
+]
 
 [project.urls]
+Homepage = "https://github.com/centarisone/centarisone-python"
 Repository = "https://github.com/centarisone/centarisone-python"
 
 [dependency-groups]
 dev = ["pytest>=8.3", "ruff>=0.12"]
 
 [build-system]
-requires = ["hatchling>=1.27"]
+requires = ["hatchling==1.33.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]

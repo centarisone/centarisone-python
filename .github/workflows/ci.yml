@@ -31,6 +31,7 @@ jobs:
 
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
+          version: "0.13.5"
           enable-cache: true
 
       # --locked fails when uv.lock does not match pyproject.toml, so the lockfile is never stale.

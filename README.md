@@ -2,9 +2,7 @@
 
 Official Python SDK for CentarisOne. It signs people in, gets tokens for a service account, checks access tokens and asks for permission decisions. It has no client for the management API.
 
-Status: in development. No version is released yet.
-
-Docs: [Contributing](CONTRIBUTING.md) · [Constraints](CONSTRAINTS.md) · [Contract](contract/auth/README.md)
+Docs: [Contributing](https://github.com/centarisone/centarisone-python/blob/main/CONTRIBUTING.md) · [Constraints](https://github.com/centarisone/centarisone-python/blob/main/CONSTRAINTS.md) · [Contract](https://github.com/centarisone/centarisone-python/blob/main/contract/auth/README.md)
 
 | Import | For |
 | --- | --- |
@@ -21,16 +19,16 @@ Docs: [Contributing](CONTRIBUTING.md) · [Constraints](CONSTRAINTS.md) · [Contr
 
 ## Install
 
-Before the first release, install a commit from GitHub with `uv`:
-
-```bash
-uv add "centarisone @ git+https://github.com/centarisone/centarisone-python@<commit>"
-```
-
-After the first release, install the package from PyPI:
+Install the package from PyPI with `uv`:
 
 ```bash
 uv add centarisone
+```
+
+To install an unreleased commit from GitHub:
+
+```bash
+uv add "centarisone @ git+https://github.com/centarisone/centarisone-python@<commit>"
 ```
 
 If you migrate from `centarisone-core`, `centarisone-verify` or `centarisone-pkce`, remove those three packages first. The imports stay the same.
@@ -40,14 +38,19 @@ If you migrate from `centarisone-core`, `centarisone-verify` or `centarisone-pkc
 For an application with a server that keeps a client secret. Every example below is complete Python code.
 
 ```python
+import logging
 import os
 import secrets
 import threading
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from typing import Any
 
-from centarisone.core import Unavailable
-from centarisone.web import InvalidClient, LoginAttempt, WebClient
+from centarisone.web import CentarisoneError, InvalidClient, LoginAttempt, Unavailable, WebClient
+
+ATTEMPT_TTL = 600.0
+MAX_ATTEMPTS = 1000
+RENEW_BEFORE = 30.0
 
 
 @dataclass
@@ -56,11 +59,18 @@ class Session:
     access_token: str
     refresh_token: str
     id_token: str
+    expires_at: float
+
+
+@dataclass
+class _SessionEntry:
+    session: Session
+    lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 # Replace these dictionaries with a shared store such as a database or Redis.
-attempts: dict[str, dict[str, Any]] = {}
-sessions: dict[str, Session] = {}
+attempts: dict[str, tuple[dict[str, Any], float]] = {}
+sessions: dict[str, _SessionEntry] = {}
 store_lock = threading.Lock()
 
 # Make one client and share it. It sends no request until you use it.
@@ -73,98 +83,164 @@ client = WebClient(
 )
 
 
+def _put_attempt(attempt_id: str, data: dict[str, Any], expires_at: float) -> bool:
+    now = time.monotonic()
+    with store_lock:
+        for key in [k for k, (_, exp) in attempts.items() if exp <= now]:
+            del attempts[key]
+        if attempt_id not in attempts and len(attempts) >= MAX_ATTEMPTS:
+            return False
+        attempts[attempt_id] = (data, expires_at)
+        return True
+
+
 def start_login() -> tuple[str, str]:
     if not client.is_available():
         raise RuntimeError("CentarisOne is unavailable.")
-    attempt = client.begin_login(organization_number="2000000000000001")
+    attempt = client.begin_login()
     attempt_id = secrets.token_urlsafe(32)
-    with store_lock:
-        attempts[attempt_id] = attempt.to_dict()
+    if not _put_attempt(attempt_id, attempt.to_dict(), time.monotonic() + ATTEMPT_TTL):
+        raise RuntimeError("Too many pending sign-ins.")
     # Set attempt_id in an HttpOnly, Secure, SameSite=Lax cookie, then redirect to authorize_url.
     return attempt_id, attempt.authorize_url
 
 
-def handle_callback(attempt_id: str | None, query: dict[str, str]) -> str:
+def end_session(session_id: str) -> None:
     with store_lock:
-        stored = attempts.get(attempt_id) if attempt_id else None
-    if stored is None:
+        entry = sessions.pop(session_id, None)
+    if entry and entry.session.refresh_token:
+        try:
+            client.revoke(entry.session.refresh_token)
+        except CentarisoneError:
+            logging.warning("refresh token was not revoked", exc_info=True)
+
+
+def handle_callback(
+    attempt_id: str | None,
+    query: dict[str, str],
+    previous_session_id: str | None = None,
+) -> str:
+    now = time.monotonic()
+    with store_lock:
+        item = attempts.get(attempt_id) if attempt_id else None
+        if item is not None and item[1] <= now and attempt_id:
+            attempts.pop(attempt_id, None)
+            item = None
+    if item is None:
         raise ValueError("Missing or expired sign-in attempt.")
 
+    stored, _ = item
     attempt = LoginAttempt.from_dict(stored)
     client.check_callback(attempt, query.get("state"), query.get("iss"))
 
-    # Take the attempt out in one atomic step before exchanging the code.
     with store_lock:
         taken = attempts.pop(attempt_id, None) if attempt_id else None
-    if taken is None:
+    if taken is None or taken[1] <= time.monotonic():
         raise ValueError("Sign-in attempt was already used.")
     if "error" in query:
         raise RuntimeError(f"Sign-in was refused: {query['error']}")
+    if previous_session_id:
+        end_session(previous_session_id)
 
-    tokens = client.exchange_code(
-        LoginAttempt.from_dict(taken),
-        query.get("code", ""),
-        query.get("state"),
-        query.get("iss"),
-    )
+    try:
+        tokens = client.exchange_code(
+            LoginAttempt.from_dict(taken[0]),
+            query.get("code", ""),
+            query.get("state"),
+            query.get("iss"),
+        )
+    except Unavailable as err:
+        if not err.request_sent and attempt_id and taken[1] > time.monotonic():
+            _put_attempt(attempt_id, taken[0], taken[1])
+        raise
+
     session_id = secrets.token_urlsafe(32)
     with store_lock:
-        sessions[session_id] = Session(
-            sub=tokens.id_claims.sub,
-            access_token=tokens.access_token,
-            refresh_token=tokens.refresh_token or "",
-            id_token=tokens.id_token,
+        sessions[session_id] = _SessionEntry(
+            Session(
+                sub=tokens.id_claims.sub,
+                access_token=tokens.access_token,
+                refresh_token=tokens.refresh_token or "",
+                id_token=tokens.id_token,
+                expires_at=float(tokens.access_claims.exp),
+            )
         )
     return session_id
 
 
-def renew_session(session_id: str) -> Session | None:
+def live_session(session_id: str) -> Session | None:
     with store_lock:
-        current = sessions.get(session_id)
-    if current is None:
-        return None
-    # Run one refresh at a time per sign-in across all workers.
-    try:
-        newer = client.refresh(current.refresh_token)
-    except InvalidClient:
-        raise
-    except Unavailable as err:
-        if not err.request_sent:
-            raise
-        with store_lock:
-            sessions.pop(session_id, None)
-        return None
-    if newer.access_claims.sub != current.sub:
-        raise RuntimeError("Token belongs to another person.")
-    updated = Session(
-        sub=current.sub,
-        access_token=newer.access_token,
-        refresh_token=newer.refresh_token,
-        id_token=current.id_token,
-    )
-    with store_lock:
-        if session_id not in sessions:
+        entry = sessions.get(session_id)
+        if entry is None:
             return None
-        sessions[session_id] = updated
-    return updated
+        current = entry.session
+    if current.expires_at > time.time() + RENEW_BEFORE:
+        return current
+
+    with entry.lock:
+        with store_lock:
+            if sessions.get(session_id) is not entry:
+                return None
+            current = entry.session
+        if current.expires_at > time.time() + RENEW_BEFORE:
+            return current
+        try:
+            newer = client.refresh(current.refresh_token)
+        except InvalidClient:
+            raise
+        except Unavailable as err:
+            if not err.request_sent:
+                raise
+            with store_lock:
+                if sessions.get(session_id) is entry:
+                    sessions.pop(session_id, None)
+            return None
+        except CentarisoneError:
+            with store_lock:
+                if sessions.get(session_id) is entry:
+                    sessions.pop(session_id, None)
+            return None
+        if newer.access_claims.sub != current.sub:
+            with store_lock:
+                if sessions.get(session_id) is entry:
+                    sessions.pop(session_id, None)
+            return None
+        updated = Session(
+            sub=current.sub,
+            access_token=newer.access_token,
+            refresh_token=newer.refresh_token,
+            id_token=current.id_token,
+            expires_at=float(newer.access_claims.exp),
+        )
+        with store_lock:
+            if sessions.get(session_id) is not entry:
+                return None
+            entry.session = updated
+        return updated
 
 
 def sign_out(session_id: str) -> str:
     if not client.is_available():
         raise RuntimeError("CentarisOne is unavailable. You are still signed in.")
     with store_lock:
-        current = sessions.pop(session_id, None)
-    if current and current.refresh_token:
-        client.revoke(current.refresh_token)
-    return client.sign_out_url(
-        id_token=current.id_token if current else None,
+        entry = sessions.get(session_id)
+        id_token = entry.session.id_token if entry else None
+    url = client.sign_out_url(
+        id_token=id_token,
         return_to="https://app.example.com/bye",
     )
+    end_session(session_id)
+    return url
 ```
+
+The per-session lock works inside one process. With more than one server or worker process, use a lock in your shared store instead. Read the session again inside the lock, and update it only if it still exists.
+
+If CentarisOne is down, do not clear the local session alone. On a shared computer, the session at CentarisOne stays open, so the next sign-in passes without a password.
 
 What your application must do, because the SDK stores nothing and sets no cookie:
 
 - Tie the attempt to the browser that started with an `HttpOnly`, `Secure`, `SameSite=Lax` cookie. Never look up an attempt by `state` alone.
+- Never store the attempt in a cookie that is only signed, such as a default Flask session cookie. A signed cookie can be read by the browser, which exposes `code_verifier` and `nonce`. Store the attempt on the server, or encrypt the cookie.
 - Run `check_callback` before acting on a callback with `error`. If it fails, ignore the callback and keep the attempt.
 - Take the attempt out of its store in one atomic step after `check_callback` and before `exchange_code`.
 - Give the session a new ID after the sign-in, and store tokens on the server.
@@ -255,23 +331,95 @@ No client secret. The browser returns to `127.0.0.1` or `[::1]`, never to `local
 
 ```python
 import os
+import threading
+from collections.abc import Callable
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
 
+from centarisone.core import CentarisoneError
 from centarisone.pkce import PkceClient, TokenSet
 
-desktop = PkceClient(os.environ["CENTARISONE_ISSUER"], os.environ["CENTARISONE_CLIENT_ID"])
 
+def desktop_sign_in(
+    desktop: PkceClient,
+    open_url: Callable[[str], None],
+    timeout: float = 120.0,
+) -> TokenSet:
+    done = threading.Event()
+    lock = threading.Lock()
+    used = False
+    outcome: list[TokenSet | Exception] = []
 
-def start_desktop_login(port: int) -> tuple[str, object]:
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            nonlocal used
+            parts = urlsplit(self.path)
+            params = {k: v[0] for k, v in parse_qs(parts.query).items()}
+            try:
+                if parts.path != "/callback":
+                    raise ValueError("wrong path")
+                desktop.check_callback(attempt, params.get("state"), params.get("iss"))
+            except (CentarisoneError, ValueError):
+                self.send_response(404)
+                self.end_headers()
+                return
+            with lock:
+                if used:
+                    self.send_response(400)
+                    self.end_headers()
+                    return
+                used = True
+            if "error" in params:
+                self.send_response(403)
+                self.end_headers()
+                outcome.append(RuntimeError(f"Sign-in was refused: {params['error']}"))
+                done.set()
+                return
+            try:
+                tokens = desktop.exchange_code(
+                    attempt,
+                    params.get("code", ""),
+                    params.get("state"),
+                    params.get("iss"),
+                )
+            except Exception as err:
+                self.send_response(502)
+                self.end_headers()
+                outcome.append(err)
+                done.set()
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"Signed in. You can close this window.")
+            outcome.append(tokens)
+            done.set()
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
     attempt = desktop.begin_login(f"http://127.0.0.1:{port}/callback")
-    return attempt.authorize_url, attempt
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        open_url(attempt.authorize_url)
+        if not done.wait(timeout):
+            raise TimeoutError("Timed out waiting for sign-in callback.")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    result = outcome[0]
+    if isinstance(result, Exception):
+        raise result
+    return result
 
 
-def finish_desktop_login(attempt: object, code: str, state: str, iss: str) -> TokenSet:
-    from centarisone.pkce import LoginAttempt
-
-    assert isinstance(attempt, LoginAttempt)
-    desktop.check_callback(attempt, state, iss)
-    return desktop.exchange_code(attempt, code, state, iss)
+if __name__ == "__main__":
+    desktop = PkceClient(os.environ["CENTARISONE_ISSUER"], os.environ["CENTARISONE_CLIENT_ID"])
+    tokens = desktop_sign_in(desktop, lambda url: print("Open in your browser:", url))
+    print("Signed in as:", tokens.id_claims.sub if tokens.id_claims else "")
 ```
 
 Your program listens on `127.0.0.1` or `[::1]` and keeps tokens in the operating system credential store. Only the ID token is checked; the access token is checked by the API.
@@ -337,4 +485,4 @@ async def refresh_and_store(
 make check
 ```
 
-`make check` runs `uv sync --locked`, `ruff format --check .`, `ruff check .` and `pytest`. See [CONTRIBUTING.md](CONTRIBUTING.md) and [CONSTRAINTS.md](CONSTRAINTS.md).
+`make check` runs `uv sync --locked`, `ruff format --check .`, `ruff check .` and `pytest`. See [CONTRIBUTING.md](https://github.com/centarisone/centarisone-python/blob/main/CONTRIBUTING.md) and [CONSTRAINTS.md](https://github.com/centarisone/centarisone-python/blob/main/CONSTRAINTS.md).
